@@ -1,4 +1,5 @@
-import type { AppInfo, ColorScheme, SessionState, Settings, SettingsPatch } from "../ipc/generated";
+import type { AppInfo, AudioDevice, AudioDevices, ColorScheme, MediaCache, SessionState, Settings, SettingsPatch } from "../ipc/generated";
+import { formatSize } from "./media";
 import { h, icon, icons } from "./dom";
 
 export interface SettingsProps {
@@ -8,6 +9,22 @@ export interface SettingsProps {
   onChange(patch: SettingsPatch): void;
   onBack(): void;
   onUnlink(): void;
+  cache: MediaCache | null;
+  onClearCache(): void;
+  devices: AudioDevices | null;
+  onSelectAudio(input?: string, output?: string): void;
+}
+
+function deviceSelect(label: string, id: string, list: AudioDevice[], current: string | undefined, onPick: (v: string) => void): HTMLElement {
+  const select = h(
+    "select",
+    { class: "input select", attrs: { id, "data-focus-key": id } },
+    h("option", { text: "System default", attrs: { value: "" } }),
+    ...list.map((d) => h("option", { text: d.name, attrs: { value: d.id } })),
+  );
+  select.value = current ?? "";
+  select.addEventListener("change", () => onPick(select.value));
+  return h("div", { class: "row" }, h("div", { class: "row__text" }, h("label", { attrs: { for: id }, text: label })), select);
 }
 
 const STORAGE_TEXT = {
@@ -138,7 +155,7 @@ function zoomStepper(zoom: number, onChange: (v: number) => void) {
   );
 }
 
-export function settingsView({ settings: s, info, session, onChange, onBack, onUnlink }: SettingsProps): HTMLElement {
+export function settingsView({ settings: s, info, session, onChange, onBack, onUnlink, cache, onClearCache, devices, onSelectAudio }: SettingsProps): HTMLElement {
   const backgroundDetail = s.tray_available
     ? "Closing the window keeps Courier in the tray so messages keep arriving."
     : "No tray was found on this desktop, so closing the window quits Courier.";
@@ -176,6 +193,50 @@ export function settingsView({ settings: s, info, session, onChange, onBack, onU
         schemePicker(s.color_scheme, (v) => onChange({ color_scheme: v })),
         zoomStepper(s.zoom, (v) => onChange({ zoom: v })),
       ),
+      h(
+        "section",
+        { class: "group" },
+        h("h2", { text: "Notifications" }),
+        toggle(
+          "Show message text",
+          "Off: notifications only say that a message arrived, without the sender or text.",
+          s.message_previews,
+          (v) => onChange({ message_previews: v }),
+        ),
+      ),
+      devices &&
+        h(
+          "section",
+          { class: "group" },
+          h("h2", { text: "Calls" }),
+          deviceSelect("Microphone", "mic-select", devices.inputs, devices.input, (v) => onSelectAudio(v, undefined)),
+          deviceSelect("Speaker", "spk-select", devices.outputs, devices.output, (v) => onSelectAudio(undefined, v)),
+        ),
+      cache &&
+        h(
+          "section",
+          { class: "group" },
+          h("h2", { text: "Storage" }),
+          h(
+            "div",
+            { class: "row" },
+            h(
+              "div",
+              { class: "row__text" },
+              h("span", { text: "Downloaded media" }),
+              h("p", {
+                class: "muted",
+                text: `${formatSize(cache.bytes) || "0 B"} of ${formatSize(cache.limit)}. The oldest files are removed when it fills up; they download again when you open them.`,
+              }),
+            ),
+            h("button", {
+              class: "button",
+              text: "Clear",
+              attrs: { type: "button", "data-focus-key": "clear-cache" },
+              on: { click: onClearCache },
+            }),
+          ),
+        ),
       h(
         "section",
         { class: "group" },

@@ -13,6 +13,8 @@ pub struct Paths {
     pub data: PathBuf,
     /// Per-user tmpfs (`$XDG_RUNTIME_DIR/courier`): ephemeral sessions.
     pub runtime: PathBuf,
+    /// `$XDG_CACHE_HOME/courier`: profile photos of the saved session.
+    pub cache: PathBuf,
 }
 
 /// The files of one store set (saved or ephemeral).
@@ -63,6 +65,24 @@ impl Paths {
 
     pub fn salt(&self) -> PathBuf {
         self.data.join("key.salt")
+    }
+
+    /// Attachment cache. An ephemeral session keeps its files on tmpfs.
+    pub fn media(&self, ephemeral: bool) -> PathBuf {
+        if ephemeral {
+            self.runtime.join("media")
+        } else {
+            self.cache.join("media")
+        }
+    }
+
+    /// Profile photo cache. An ephemeral session keeps its photos on tmpfs.
+    pub fn avatars(&self, ephemeral: bool) -> PathBuf {
+        if ephemeral {
+            self.runtime.join("avatars")
+        } else {
+            self.cache.join("avatars")
+        }
     }
 }
 

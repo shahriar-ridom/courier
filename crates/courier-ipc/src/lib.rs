@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Bumped on any breaking change to the envelope or a payload.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Hard cap on one inbound message, checked before JSON parsing.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -26,6 +26,18 @@ pub const PASSPHRASE_MAX: usize = 256;
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 pub const MAX_JID_LEN: usize = 128;
 pub const MAX_PAGE: u32 = 200;
+pub const MAX_MESSAGE_ID_LEN: usize = 128;
+/// An emoji sequence (with skin tone and ZWJ joins) fits comfortably.
+pub const MAX_EMOJI_BYTES: usize = 64;
+/// WhatsApp's own limit on forwarding one message.
+pub const MAX_FORWARD_TARGETS: usize = 5;
+pub const MAX_QUERY_CHARS: usize = 200;
+/// Captions follow the text limit; tokens are what `media.pick` returned.
+pub const MAX_TOKEN_LEN: usize = 64;
+/// Audio device ids are PipeWire node names.
+pub const MAX_DEVICE_ID_LEN: usize = 256;
+/// A year, in seconds: the longest mute WhatsApp offers short of "always".
+pub const MAX_MUTE_SECS: i64 = 366 * 24 * 3600;
 
 // ---------------------------------------------------------------------------
 // Envelopes
@@ -164,7 +176,142 @@ pub enum Request {
         limit: u32,
     },
     #[serde(rename = "messages.send_text")]
-    MessagesSendText { chat: String, text: String },
+    MessagesSendText {
+        chat: String,
+        text: String,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+    },
+    /// React to a message; an empty `emoji` removes this account's reaction.
+    #[serde(rename = "messages.react")]
+    MessagesReact {
+        chat: String,
+        id: String,
+        emoji: String,
+    },
+    /// Replace the text of a message this account sent.
+    #[serde(rename = "messages.edit")]
+    MessagesEdit {
+        chat: String,
+        id: String,
+        text: String,
+    },
+    #[serde(rename = "messages.delete")]
+    MessagesDelete {
+        chat: String,
+        id: String,
+        for_everyone: bool,
+    },
+    #[serde(rename = "messages.forward")]
+    MessagesForward {
+        chat: String,
+        id: String,
+        to: Vec<String>,
+    },
+    /// Tell the chat this account is typing (or stopped).
+    #[serde(rename = "chats.set_typing")]
+    ChatsSetTyping { chat: String, composing: bool },
+    /// Archive, pin or mute; omitted fields stay as they are.
+    #[serde(rename = "chats.update")]
+    ChatsUpdate(ChatPatch),
+    /// Full-text search over stored message text, newest first.
+    #[serde(rename = "search.messages")]
+    SearchMessages { query: String, limit: u32 },
+    /// Saved contacts, for starting a new chat.
+    #[serde(rename = "contacts.list")]
+    ContactsList,
+    /// Fetch a message's file into the media cache (videos and documents
+    /// wait for this; images, stickers and voice notes load on display).
+    #[serde(rename = "media.download")]
+    MediaDownload { chat: String, id: String },
+    /// Save a message's file through the system file chooser.
+    #[serde(rename = "media.save")]
+    MediaSave { chat: String, id: String },
+    /// Open a message's file in the default application.
+    #[serde(rename = "media.open")]
+    MediaOpen { chat: String, id: String },
+    /// Show the system file chooser; the page never sees file paths.
+    #[serde(rename = "media.pick")]
+    MediaPick,
+    /// Forget files picked or dropped but not sent.
+    #[serde(rename = "media.discard")]
+    MediaDiscard { tokens: Vec<String> },
+    #[serde(rename = "media.send")]
+    MediaSend {
+        chat: String,
+        token: String,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        /// Send pictures and videos as files, uncompressed.
+        #[serde(default)]
+        as_document: bool,
+    },
+    #[serde(rename = "media.cache_info")]
+    MediaCacheInfo,
+    #[serde(rename = "media.clear_cache")]
+    MediaClearCache,
+    /// Start recording a voice note from the default microphone.
+    #[serde(rename = "voice.start")]
+    VoiceStart { chat: String },
+    /// Stop recording; send it unless `cancel`.
+    #[serde(rename = "voice.stop")]
+    VoiceStop { cancel: bool },
+    /// The current call, if any (after a reload).
+    #[serde(rename = "call.get")]
+    CallGet,
+    /// Start a voice call with a one-to-one chat.
+    #[serde(rename = "call.start")]
+    CallStart { chat: String },
+    #[serde(rename = "call.accept")]
+    CallAccept,
+    #[serde(rename = "call.decline")]
+    CallDecline,
+    /// End the call, or cancel it while it rings.
+    #[serde(rename = "call.hangup")]
+    CallHangup,
+    #[serde(rename = "call.mute")]
+    CallMute { muted: bool },
+    /// Newest first.
+    #[serde(rename = "calls.list")]
+    CallsList { limit: u32 },
+    #[serde(rename = "audio.devices")]
+    AudioDevices,
+    /// Choose microphone and speaker; an empty string means the system default.
+    #[serde(rename = "audio.select")]
+    AudioSelect {
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(Serialize, TS))]
+#[serde(deny_unknown_fields)]
+pub struct ChatPatch {
+    pub chat: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// Seconds from now; `0` unmutes and `-1` mutes until unmuted.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mute_for: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,7 +331,161 @@ pub enum Response {
     #[serde(rename = "messages")]
     Messages(Vec<ChatMessage>),
     #[serde(rename = "message")]
-    Message(ChatMessage),
+    Message(Box<ChatMessage>),
+    #[serde(rename = "search")]
+    Search(Vec<SearchHit>),
+    #[serde(rename = "contacts")]
+    Contacts(Vec<Contact>),
+    #[serde(rename = "picked")]
+    Picked(Vec<PickedFile>),
+    #[serde(rename = "cache")]
+    Cache(MediaCache),
+    #[serde(rename = "call")]
+    Call(Option<CallInfo>),
+    #[serde(rename = "calls")]
+    Calls(Vec<CallRecord>),
+    #[serde(rename = "devices")]
+    Devices(AudioDevices),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CallPhase {
+    /// Incoming, waiting for this account to answer.
+    Ringing,
+    /// Outgoing, waiting for the other side.
+    Calling,
+    /// Answered; the media path is being set up.
+    Connecting,
+    Active,
+    Ended,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct CallInfo {
+    pub id: String,
+    /// The other person's chat JID.
+    pub peer: String,
+    pub name: String,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    pub incoming: bool,
+    pub video: bool,
+    pub phase: CallPhase,
+    /// Unix seconds when audio started flowing.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    pub muted: bool,
+    /// Why it ended, for the closing screen.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CallOutcome {
+    Answered,
+    Missed,
+    Declined,
+    /// Outgoing call ended before the other side answered.
+    Cancelled,
+    /// Answered on another of this account's devices.
+    Elsewhere,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct CallRecord {
+    pub id: String,
+    pub peer: String,
+    pub name: String,
+    pub incoming: bool,
+    pub video: bool,
+    pub ts: i64,
+    /// Seconds of conversation; 0 if never answered.
+    pub duration: u32,
+    pub outcome: CallOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+    /// Chosen ids; absent means the system default.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// A file chosen for sending. `preview` is set for pictures.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct PickedFile {
+    pub token: String,
+    pub name: String,
+    pub size: u64,
+    pub kind: MessageKind,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct MediaCache {
+    pub bytes: u64,
+    pub limit: u64,
+}
+
+/// What the page needs to show an attachment.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct MediaInfo {
+    /// `courier-media://media/...` for the full file; loading it downloads it.
+    pub url: String,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Seconds.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+    pub voice: bool,
+    /// The file is in the media cache now.
+    pub downloaded: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +594,58 @@ pub struct ChatSummary {
     pub last_preview: Option<String>,
     pub last_from_me: bool,
     pub unread: u32,
+    pub archived: bool,
+    pub pinned: bool,
+    /// Unix seconds; `0` not muted, `-1` muted until unmuted.
+    pub muted_until: i64,
+    /// `courier-media://avatar/...` when a profile photo is cached.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct Quote {
+    pub id: String,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub from_me: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: u32,
+    /// This account is among the reactors.
+    pub mine: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct SearchHit {
+    pub chat: String,
+    pub chat_name: String,
+    pub id: String,
+    pub ts: i64,
+    pub from_me: bool,
+    /// Excerpt; matched terms sit between U+0001 and U+0002.
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct Contact {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -339,6 +692,16 @@ pub struct ChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub status: MessageStatus,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Quote>,
+    pub edited: bool,
+    /// Deleted for everyone; `text` is gone.
+    pub revoked: bool,
+    pub reactions: Vec<Reaction>,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -439,6 +802,45 @@ pub enum Event {
         chat: String,
         ids: Vec<String>,
         status: MessageStatus,
+    },
+    /// Edited, deleted for everyone, or reactions changed: replace by `id`.
+    #[serde(rename = "messages.updated")]
+    MessagesUpdated { messages: Vec<ChatMessage> },
+    /// Deleted for me (here or on another device).
+    #[serde(rename = "messages.removed")]
+    MessagesRemoved { chat: String, ids: Vec<String> },
+    #[serde(rename = "chat.typing")]
+    ChatTyping {
+        chat: String,
+        sender: String,
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_name: Option<String>,
+        composing: bool,
+    },
+    /// Open this chat (a notification was clicked).
+    #[serde(rename = "chat.open")]
+    ChatOpen { chat: String },
+    /// Files dropped on the window, ready to send.
+    #[serde(rename = "media.dropped")]
+    MediaDropped { files: Vec<PickedFile> },
+    /// The call changed; `None` when there is no call any more.
+    #[serde(rename = "call.changed")]
+    CallChanged {
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call: Option<CallInfo>,
+    },
+    /// A call ended and was added to the history.
+    #[serde(rename = "calls.updated")]
+    CallsUpdated,
+    /// Voice recording progress; `seconds` counts up while recording.
+    #[serde(rename = "voice.state")]
+    VoiceState {
+        recording: bool,
+        seconds: u32,
+        /// 0 to 1, for the level meter.
+        level: f32,
     },
 }
 
@@ -548,11 +950,39 @@ impl Request {
             Request::ChatsMarkRead { .. } => "chats.mark_read",
             Request::MessagesList { .. } => "messages.list",
             Request::MessagesSendText { .. } => "messages.send_text",
+            Request::MessagesReact { .. } => "messages.react",
+            Request::MessagesEdit { .. } => "messages.edit",
+            Request::MessagesDelete { .. } => "messages.delete",
+            Request::MessagesForward { .. } => "messages.forward",
+            Request::ChatsSetTyping { .. } => "chats.set_typing",
+            Request::ChatsUpdate(_) => "chats.update",
+            Request::SearchMessages { .. } => "search.messages",
+            Request::ContactsList => "contacts.list",
+            Request::MediaDownload { .. } => "media.download",
+            Request::MediaSave { .. } => "media.save",
+            Request::MediaOpen { .. } => "media.open",
+            Request::MediaPick => "media.pick",
+            Request::MediaDiscard { .. } => "media.discard",
+            Request::MediaSend { .. } => "media.send",
+            Request::MediaCacheInfo => "media.cache_info",
+            Request::MediaClearCache => "media.clear_cache",
+            Request::VoiceStart { .. } => "voice.start",
+            Request::VoiceStop { .. } => "voice.stop",
+            Request::CallGet => "call.get",
+            Request::CallStart { .. } => "call.start",
+            Request::CallAccept => "call.accept",
+            Request::CallDecline => "call.decline",
+            Request::CallHangup => "call.hangup",
+            Request::CallMute { .. } => "call.mute",
+            Request::CallsList { .. } => "calls.list",
+            Request::AudioDevices => "audio.devices",
+            Request::AudioSelect { .. } => "audio.select",
         }
     }
 
-    /// Served by the messaging core rather than the shell.
-    pub fn is_core(&self) -> bool {
+    /// Answered asynchronously: by the messaging core, or by the shell after
+    /// a native dialog or the audio pipeline. The rest answer on the spot.
+    pub fn is_async(&self) -> bool {
         !matches!(
             self,
             Request::AppInfo
@@ -620,20 +1050,198 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::MessagesSendText { chat, text } => {
+            Request::MessagesSendText {
+                chat,
+                text,
+                reply_to,
+            } => {
                 validate_jid(chat)?;
-                if text.trim().is_empty() {
-                    return Err(IpcError::new(
-                        ErrorCode::InvalidArgument,
-                        "message is empty",
-                    ));
-                }
-                if text.len() > MAX_TEXT_BYTES {
-                    return Err(IpcError::new(ErrorCode::TooLarge, "message is too long"));
+                validate_text(text)?;
+                if let Some(id) = reply_to {
+                    validate_message_id(id)?;
                 }
                 Ok(())
             }
+            Request::MessagesReact { chat, id, emoji } => {
+                validate_jid(chat)?;
+                validate_message_id(id)?;
+                if emoji.len() > MAX_EMOJI_BYTES
+                    || emoji.chars().any(|c| c.is_ascii() || c.is_control())
+                {
+                    return Err(IpcError::new(ErrorCode::InvalidArgument, "not an emoji"));
+                }
+                Ok(())
+            }
+            Request::MessagesEdit { chat, id, text } => {
+                validate_jid(chat)?;
+                validate_message_id(id)?;
+                validate_text(text)
+            }
+            Request::MessagesDelete { chat, id, .. } => {
+                validate_jid(chat)?;
+                validate_message_id(id)
+            }
+            Request::MessagesForward { chat, id, to } => {
+                validate_jid(chat)?;
+                validate_message_id(id)?;
+                if to.is_empty() || to.len() > MAX_FORWARD_TARGETS {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("forward to 1 to {MAX_FORWARD_TARGETS} chats"),
+                    ));
+                }
+                to.iter().try_for_each(|t| validate_jid(t))
+            }
+            Request::ChatsSetTyping { chat, .. } => validate_jid(chat),
+            Request::ChatsUpdate(patch) => {
+                validate_jid(&patch.chat)?;
+                if let Some(secs) = patch.mute_for
+                    && !(secs == -1 || (0..=MAX_MUTE_SECS).contains(&secs))
+                {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "mute length out of range",
+                    ));
+                }
+                Ok(())
+            }
+            Request::SearchMessages { query, limit } => {
+                let n = query.trim().chars().count();
+                if n == 0 || n > MAX_QUERY_CHARS {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("search for 1 to {MAX_QUERY_CHARS} characters"),
+                    ));
+                }
+                if !(1..=MAX_PAGE).contains(limit) {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("limit must be between 1 and {MAX_PAGE}"),
+                    ));
+                }
+                Ok(())
+            }
+            Request::ContactsList
+            | Request::MediaPick
+            | Request::MediaCacheInfo
+            | Request::MediaClearCache
+            | Request::VoiceStop { .. } => Ok(()),
+            Request::MediaDownload { chat, id }
+            | Request::MediaSave { chat, id }
+            | Request::MediaOpen { chat, id } => {
+                validate_jid(chat)?;
+                validate_message_id(id)
+            }
+            Request::MediaDiscard { tokens } => {
+                if tokens.len() > 64 {
+                    return Err(IpcError::new(ErrorCode::TooLarge, "too many files"));
+                }
+                tokens.iter().try_for_each(|t| validate_token(t))
+            }
+            Request::MediaSend {
+                chat,
+                token,
+                caption,
+                ..
+            } => {
+                validate_jid(chat)?;
+                validate_token(token)?;
+                match caption {
+                    Some(c) if c.len() > MAX_TEXT_BYTES => {
+                        Err(IpcError::new(ErrorCode::TooLarge, "caption is too long"))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Request::VoiceStart { chat } => validate_jid(chat),
+            Request::CallStart { chat } => {
+                validate_jid(chat)?;
+                if chat.ends_with("@g.us") {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "group calls aren't supported yet",
+                    ));
+                }
+                Ok(())
+            }
+            Request::CallGet
+            | Request::CallAccept
+            | Request::CallDecline
+            | Request::CallHangup
+            | Request::CallMute { .. }
+            | Request::AudioDevices => Ok(()),
+            Request::CallsList { limit } => {
+                if (1..=MAX_PAGE).contains(limit) {
+                    Ok(())
+                } else {
+                    Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("limit must be between 1 and {MAX_PAGE}"),
+                    ))
+                }
+            }
+            Request::AudioSelect { input, output } => [input, output]
+                .into_iter()
+                .flatten()
+                .try_for_each(|d| validate_device(d)),
         }
+    }
+}
+
+fn validate_text(text: &str) -> Result<(), IpcError> {
+    if text.trim().is_empty() {
+        return Err(IpcError::new(
+            ErrorCode::InvalidArgument,
+            "message is empty",
+        ));
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(IpcError::new(ErrorCode::TooLarge, "message is too long"));
+    }
+    Ok(())
+}
+
+/// PipeWire node names: printable ASCII without quotes or control characters.
+pub fn validate_device(id: &str) -> Result<(), IpcError> {
+    if id.len() <= MAX_DEVICE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'\''))
+    {
+        Ok(())
+    } else {
+        Err(IpcError::new(
+            ErrorCode::InvalidArgument,
+            "unknown audio device",
+        ))
+    }
+}
+
+/// File tokens are lowercase hex handed out by the shell.
+pub fn validate_token(token: &str) -> Result<(), IpcError> {
+    if !token.is_empty()
+        && token.len() <= MAX_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(IpcError::new(ErrorCode::InvalidArgument, "unknown file"))
+    }
+}
+
+/// Message ids are opaque but plain: letters, digits and `-_.:`.
+pub fn validate_message_id(id: &str) -> Result<(), IpcError> {
+    let ok = !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    if ok {
+        Ok(())
+    } else {
+        Err(IpcError::new(ErrorCode::InvalidArgument, "unknown message"))
     }
 }
 
@@ -716,11 +1324,11 @@ mod tests {
     #[test]
     fn decodes_unit_and_param_requests() {
         assert_eq!(
-            decode(r#"{"v":2,"id":1,"method":"app.info"}"#).unwrap(),
+            decode(r#"{"v":5,"id":1,"method":"app.info"}"#).unwrap(),
             (1, Request::AppInfo)
         );
         let (_, req) =
-            decode(r#"{"v":2,"id":2,"method":"settings.update","params":{"zoom":1.25}}"#).unwrap();
+            decode(r#"{"v":5,"id":2,"method":"settings.update","params":{"zoom":1.25}}"#).unwrap();
         assert_eq!(
             req,
             Request::SettingsUpdate(SettingsPatch {
@@ -733,14 +1341,14 @@ mod tests {
     #[test]
     fn rejects_unknown_method_and_fields() {
         let (id, err) =
-            decode(r#"{"v":2,"id":3,"method":"fs.read","params":{"path":"/etc/passwd"}}"#)
+            decode(r#"{"v":5,"id":3,"method":"fs.read","params":{"path":"/etc/passwd"}}"#)
                 .unwrap_err();
         assert_eq!((id, err.code), (Some(3), ErrorCode::Malformed));
         let (_, err) =
-            decode(r#"{"v":2,"id":4,"method":"settings.update","params":{"evil":true}}"#)
+            decode(r#"{"v":5,"id":4,"method":"settings.update","params":{"evil":true}}"#)
                 .unwrap_err();
         assert_eq!(err.code, ErrorCode::Malformed);
-        let (_, err) = decode(r#"{"v":2,"id":5,"method":"app.info","extra":1}"#).unwrap_err();
+        let (_, err) = decode(r#"{"v":5,"id":5,"method":"app.info","extra":1}"#).unwrap_err();
         assert_eq!(err.code, ErrorCode::Malformed);
     }
 
@@ -749,11 +1357,11 @@ mod tests {
         let (_, err) = decode(r#"{"v":1,"id":6,"method":"app.info"}"#).unwrap_err();
         assert_eq!(err.code, ErrorCode::VersionMismatch);
         let huge = format!(
-            r#"{{"v":2,"id":7,"method":"link.open","params":{{"url":"{}"}}}}"#,
+            r#"{{"v":5,"id":7,"method":"link.open","params":{{"url":"{}"}}}}"#,
             "a".repeat(MAX_MESSAGE_BYTES)
         );
         assert_eq!(decode(&huge).unwrap_err().1.code, ErrorCode::TooLarge);
-        let (_, err) = decode(r#"{"v":2,"id":8,"method":"settings.update","params":{"zoom":40}}"#)
+        let (_, err) = decode(r#"{"v":5,"id":8,"method":"settings.update","params":{"zoom":40}}"#)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(
@@ -795,24 +1403,24 @@ mod tests {
     #[test]
     fn session_and_chat_validation() {
         let ok = [
-            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"+15551234567"}}"#,
-            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":50}}"#,
-            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1203-1@g.us","before":17,"limit":1}}"#,
-            r#"{"v":2,"id":1,"method":"messages.send_text","params":{"chat":"99:1@lid","text":"hi"}}"#,
-            r#"{"v":2,"id":1,"method":"session.create_passphrase","params":{"passphrase":"correct horse"}}"#,
+            r#"{"v":5,"id":1,"method":"session.pair_with_phone","params":{"phone":"+15551234567"}}"#,
+            r#"{"v":5,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":50}}"#,
+            r#"{"v":5,"id":1,"method":"messages.list","params":{"chat":"1203-1@g.us","before":17,"limit":1}}"#,
+            r#"{"v":5,"id":1,"method":"messages.send_text","params":{"chat":"99:1@lid","text":"hi"}}"#,
+            r#"{"v":5,"id":1,"method":"session.create_passphrase","params":{"passphrase":"correct horse"}}"#,
         ];
         for raw in ok {
             assert!(decode(raw).is_ok(), "{raw}");
         }
         let bad = [
-            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"555-1234"}}"#,
-            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"123"}}"#,
-            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":0}}"#,
-            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@evil.com","limit":5}}"#,
-            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"a b@g.us","limit":5}}"#,
-            r#"{"v":2,"id":1,"method":"messages.send_text","params":{"chat":"1@g.us","text":"   "}}"#,
-            r#"{"v":2,"id":1,"method":"session.create_passphrase","params":{"passphrase":"short"}}"#,
-            r#"{"v":2,"id":1,"method":"session.unlock","params":{"passphrase":""}}"#,
+            r#"{"v":5,"id":1,"method":"session.pair_with_phone","params":{"phone":"555-1234"}}"#,
+            r#"{"v":5,"id":1,"method":"session.pair_with_phone","params":{"phone":"123"}}"#,
+            r#"{"v":5,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":0}}"#,
+            r#"{"v":5,"id":1,"method":"messages.list","params":{"chat":"1555@evil.com","limit":5}}"#,
+            r#"{"v":5,"id":1,"method":"messages.list","params":{"chat":"a b@g.us","limit":5}}"#,
+            r#"{"v":5,"id":1,"method":"messages.send_text","params":{"chat":"1@g.us","text":"   "}}"#,
+            r#"{"v":5,"id":1,"method":"session.create_passphrase","params":{"passphrase":"short"}}"#,
+            r#"{"v":5,"id":1,"method":"session.unlock","params":{"passphrase":""}}"#,
         ];
         for raw in bad {
             assert_eq!(
@@ -821,8 +1429,54 @@ mod tests {
                 "{raw}"
             );
         }
+        for raw in [
+            r#"{"v":5,"id":1,"method":"messages.react","params":{"chat":"1@g.us","id":"3EB0A1","emoji":"👍🏽"}}"#,
+            r#"{"v":5,"id":1,"method":"messages.react","params":{"chat":"1@g.us","id":"3EB0A1","emoji":""}}"#,
+            r#"{"v":5,"id":1,"method":"chats.update","params":{"chat":"1@g.us","mute_for":-1}}"#,
+            r#"{"v":5,"id":1,"method":"messages.forward","params":{"chat":"1@g.us","id":"A","to":["2@g.us"]}}"#,
+        ] {
+            assert!(decode(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            r#"{"v":5,"id":1,"method":"messages.react","params":{"chat":"1@g.us","id":"3EB0A1","emoji":"lol"}}"#,
+            r#"{"v":5,"id":1,"method":"messages.edit","params":{"chat":"1@g.us","id":"../x","text":"a"}}"#,
+            r#"{"v":5,"id":1,"method":"chats.update","params":{"chat":"1@g.us","mute_for":-5}}"#,
+            r#"{"v":5,"id":1,"method":"messages.forward","params":{"chat":"1@g.us","id":"A","to":[]}}"#,
+            r#"{"v":5,"id":1,"method":"search.messages","params":{"query":"  ","limit":20}}"#,
+        ] {
+            assert_eq!(
+                decode(raw).unwrap_err().1.code,
+                ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+        }
+        assert!(decode(r#"{"v":5,"id":1,"method":"media.send","params":{"chat":"1@g.us","token":"0af3","caption":"hi"}}"#).is_ok());
+        for raw in [
+            r#"{"v":5,"id":1,"method":"media.send","params":{"chat":"1@g.us","token":"/etc/passwd"}}"#,
+            r#"{"v":5,"id":1,"method":"media.save","params":{"chat":"1@g.us","id":"a/b"}}"#,
+            r#"{"v":5,"id":1,"method":"media.discard","params":{"tokens":["XYZ"]}}"#,
+        ] {
+            assert_eq!(
+                decode(raw).unwrap_err().1.code,
+                ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+        }
+        assert!(decode(r#"{"v":5,"id":1,"method":"audio.select","params":{"input":"alsa_input.usb-Blue_Yeti-00.analog-stereo","output":""}}"#).is_ok());
+        for raw in [
+            r#"{"v":5,"id":1,"method":"call.start","params":{"chat":"1203@g.us"}}"#,
+            r#"{"v":5,"id":1,"method":"audio.select","params":{"input":"a b"}}"#,
+            r#"{"v":5,"id":1,"method":"audio.select","params":{"input":"x\"y"}}"#,
+            r#"{"v":5,"id":1,"method":"calls.list","params":{"limit":0}}"#,
+        ] {
+            assert_eq!(
+                decode(raw).unwrap_err().1.code,
+                ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+        }
         let long = format!(
-            r#"{{"v":2,"id":1,"method":"messages.send_text","params":{{"chat":"1@g.us","text":"{}"}}}}"#,
+            r#"{{"v":5,"id":1,"method":"messages.send_text","params":{{"chat":"1@g.us","text":"{}"}}}}"#,
             "a".repeat(MAX_TEXT_BYTES + 1)
         );
         assert_eq!(decode(&long).unwrap_err().1.code, ErrorCode::TooLarge);
@@ -835,10 +1489,10 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json,
-            r#"{"v":2,"event":"window.focus","data":{"focused":true}}"#
+            r#"{"v":5,"event":"window.focus","data":{"focused":true}}"#
         );
         let json = serde_json::to_string(&ResponseEnvelope::ok(9, Response::Done)).unwrap();
-        assert_eq!(json, r#"{"v":2,"id":9,"ok":{"kind":"done"}}"#);
+        assert_eq!(json, r#"{"v":5,"id":9,"ok":{"kind":"done"}}"#);
     }
 
     /// Regenerate with `COURIER_BLESS=1 cargo test -p courier-ipc`.
@@ -865,6 +1519,20 @@ mod tests {
             MessageKind::decl(&cfg),
             MessageStatus::decl(&cfg),
             ChatMessage::decl(&cfg),
+            ChatPatch::decl(&cfg),
+            Quote::decl(&cfg),
+            Reaction::decl(&cfg),
+            SearchHit::decl(&cfg),
+            Contact::decl(&cfg),
+            PickedFile::decl(&cfg),
+            MediaCache::decl(&cfg),
+            MediaInfo::decl(&cfg),
+            CallPhase::decl(&cfg),
+            CallInfo::decl(&cfg),
+            CallOutcome::decl(&cfg),
+            CallRecord::decl(&cfg),
+            AudioDevice::decl(&cfg),
+            AudioDevices::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/courier-ipc by `COURIER_BLESS=1 cargo test -p courier-ipc`.\n// Do not edit by hand.\n\n",

@@ -80,6 +80,15 @@ the attribute affects decoding only, not the generated types.
 
 ## Gotchas found so far
 
+* A `pipewiresink` that has no data yet blocks every `pipewiresrc` in the same
+  process: the call microphone delivered nothing. Call playout and ringtones
+  use `pulsesink` (through pipewire-pulse) instead. The check is
+  `cargo test -p courier capture_delivers -- --ignored`; it needs a microphone.
+* Never set a GStreamer pipeline to NULL on the GTK thread. It waits for
+  streaming threads, and `webrtcdsp` and its probe lock each other while
+  stopping, so the window froze on hang-up. `call_audio::shut_down` does it on
+  a worker thread.
+
 * A direct dependency on `wacore` or `waproto` turns their default `simd`
   feature back on and breaks stable builds. Use the re-exports
   `whatsapp_rust::{wacore, waproto}` instead.

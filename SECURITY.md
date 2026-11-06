@@ -6,7 +6,8 @@
 | --- | --- | --- | --- |
 | Signal identity and session keys (`session.db`) | Theft from disk or backups | SQLCipher, key held in Secret Service, file mode 0600, data dir 0700 | 2 |
 | Chat history (`chats.db`) | Same | Same key scheme | 2 |
-| Media cache | Same | Cache dir 0700; optional encrypt-at-rest later | 4 |
+| Media cache | Same | Cache dir 0700, files 0600, LRU-capped at 1 GiB, Clear in Settings, on tmpfs for a session that is not saved; plaintext at rest (encryption later) | 4 |
+| Attachments from others | Content-type confusion; path traversal on save | Served only as image, video or audio types, else octet-stream with `nosniff` and `default-src 'none'`; save names reduced to a basename; unknown types open through the app chooser | 4 |
 | UI web process | Script injection from message content | Text rendered with `textContent` only; no `innerHTML` with remote data; strict CSP; `connect-src 'none'` | 1 |
 | IPC handler | Hostile page calling Rust | Navigation locked to `courier-app://app`; closed request enum; field-level validation; no generic "invoke" method | 1 |
 | Links in messages | Phishing, drive-by navigation | Never navigate in-app; open externally through the portal-aware `GtkUriLauncher` after a user click | 3 |

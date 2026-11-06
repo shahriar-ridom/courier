@@ -19,11 +19,13 @@ gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 webkit = { package = "webkit6", version = "0.6", features = ["v2_48"] }
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 async-channel = "2"
+gst = { package = "gstreamer", version = "0.25" }
+gst_app = { package = "gstreamer-app", version = "0.25" }
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "tracing-log"] }
 
 [lints]
 workspace = true

@@ -7,14 +7,22 @@
 import {
   PROTOCOL_VERSION,
   type AppInfo,
+  type AudioDevices,
+  type CallInfo,
+  type CallRecord,
   type ChatMessage,
+  type ChatPatch,
   type ChatSummary,
+  type Contact,
   type Event,
   type EventEnvelope,
   type IpcError,
+  type MediaCache,
+  type PickedFile,
   type Request,
   type Response,
   type ResponseEnvelope,
+  type SearchHit,
   type SessionState,
   type Settings,
   type SettingsPatch,
@@ -123,8 +131,92 @@ export const api = {
     const params = before === undefined ? { chat, limit } : { chat, limit, before };
     return expect(await call({ method: "messages.list", params }), "messages").data;
   },
-  async sendText(chat: string, text: string): Promise<ChatMessage> {
-    return expect(await call({ method: "messages.send_text", params: { chat, text } }), "message").data;
+  async sendText(chat: string, text: string, replyTo?: string): Promise<ChatMessage> {
+    const params = replyTo === undefined ? { chat, text } : { chat, text, reply_to: replyTo };
+    return expect(await call({ method: "messages.send_text", params }), "message").data;
+  },
+  async react(chat: string, id: string, emoji: string): Promise<void> {
+    expect(await call({ method: "messages.react", params: { chat, id, emoji } }), "done");
+  },
+  async edit(chat: string, id: string, text: string): Promise<void> {
+    expect(await call({ method: "messages.edit", params: { chat, id, text } }), "done");
+  },
+  async deleteMessage(chat: string, id: string, forEveryone: boolean): Promise<void> {
+    expect(await call({ method: "messages.delete", params: { chat, id, for_everyone: forEveryone } }), "done");
+  },
+  async forward(chat: string, id: string, to: string[]): Promise<void> {
+    expect(await call({ method: "messages.forward", params: { chat, id, to } }), "done");
+  },
+  async setTyping(chat: string, composing: boolean): Promise<void> {
+    expect(await call({ method: "chats.set_typing", params: { chat, composing } }), "done");
+  },
+  async updateChat(patch: ChatPatch): Promise<void> {
+    expect(await call({ method: "chats.update", params: patch }), "done");
+  },
+  async search(query: string, limit = 30): Promise<SearchHit[]> {
+    return expect(await call({ method: "search.messages", params: { query, limit } }), "search").data;
+  },
+  async contacts(): Promise<Contact[]> {
+    return expect(await call({ method: "contacts.list" }), "contacts").data;
+  },
+  async mediaDownload(chat: string, id: string): Promise<void> {
+    expect(await call({ method: "media.download", params: { chat, id } }), "done");
+  },
+  async mediaSave(chat: string, id: string): Promise<void> {
+    expect(await call({ method: "media.save", params: { chat, id } }), "done");
+  },
+  async mediaOpen(chat: string, id: string): Promise<void> {
+    expect(await call({ method: "media.open", params: { chat, id } }), "done");
+  },
+  async mediaPick(): Promise<PickedFile[]> {
+    return expect(await call({ method: "media.pick" }), "picked").data;
+  },
+  async mediaDiscard(tokens: string[]): Promise<void> {
+    if (tokens.length) expect(await call({ method: "media.discard", params: { tokens } }), "done");
+  },
+  async mediaSend(chat: string, token: string, caption: string | undefined, asDocument: boolean): Promise<ChatMessage> {
+    const params = caption ? { chat, token, caption, as_document: asDocument } : { chat, token, as_document: asDocument };
+    return expect(await call({ method: "media.send", params }), "message").data;
+  },
+  async cacheInfo(): Promise<MediaCache> {
+    return expect(await call({ method: "media.cache_info" }), "cache").data;
+  },
+  async clearCache(): Promise<void> {
+    expect(await call({ method: "media.clear_cache" }), "done");
+  },
+  async voiceStart(chat: string): Promise<void> {
+    expect(await call({ method: "voice.start", params: { chat } }), "done");
+  },
+  async voiceStop(cancel: boolean): Promise<void> {
+    expect(await call({ method: "voice.stop", params: { cancel } }), "done");
+  },
+  async call(): Promise<CallInfo | null> {
+    return expect(await call({ method: "call.get" }), "call").data ?? null;
+  },
+  async callStart(chat: string): Promise<CallInfo | null> {
+    return expect(await call({ method: "call.start", params: { chat } }), "call").data ?? null;
+  },
+  async callAccept(): Promise<void> {
+    expect(await call({ method: "call.accept" }), "done");
+  },
+  async callDecline(): Promise<void> {
+    expect(await call({ method: "call.decline" }), "done");
+  },
+  async callHangup(): Promise<void> {
+    expect(await call({ method: "call.hangup" }), "done");
+  },
+  async callMute(muted: boolean): Promise<void> {
+    expect(await call({ method: "call.mute", params: { muted } }), "done");
+  },
+  async calls(limit = 100): Promise<CallRecord[]> {
+    return expect(await call({ method: "calls.list", params: { limit } }), "calls").data;
+  },
+  async audioDevices(): Promise<AudioDevices> {
+    return expect(await call({ method: "audio.devices" }), "devices").data;
+  },
+  async audioSelect(input?: string, output?: string): Promise<AudioDevices> {
+    const params = { ...(input !== undefined ? { input } : {}), ...(output !== undefined ? { output } : {}) };
+    return expect(await call({ method: "audio.select", params }), "devices").data;
   },
 };
 

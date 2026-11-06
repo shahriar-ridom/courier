@@ -2,8 +2,8 @@
 //! Commands and protocol events are handled strictly in order, so store
 //! writes see events in the order the library delivered them.
 
-use courier_ipc::{ChatMessage, MessageKind, MessageStatus, QrCode, SessionState, Storage};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use courier_ipc::{ChatMessage, MessageStatus, QrCode, SessionState, Storage};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::{
     Client, Jid,
@@ -17,10 +17,17 @@ use whatsapp_rust::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Cmd, CoreError, CoreEvent, Redacted, extract,
+    Cmd, CoreError, CoreEvent, Notification,
+    actions::{self, Ctx},
+    background,
+    calls::{self, CallCtx, Calls},
+    extract,
+    extract::Inbound,
     keys::{self, DbKey, KeyringError},
+    media::{self, Locks, MediaCtx},
+    now,
     paths::{self, Paths, StoreFiles},
-    store::{NewMessage, Store, StoreError},
+    store::{NewMessage, Store, StoreError, kind_label},
 };
 
 /// Device name shown in the phone's Linked devices list.
@@ -34,6 +41,8 @@ struct Live {
     store: Store,
     bot: Option<BotHandle>,
     client: Option<Arc<Client>>,
+    /// Group names and profile photos; started once online.
+    background: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) struct Actor {
@@ -45,9 +54,12 @@ pub(crate) struct Actor {
     wa_tx: mpsc::UnboundedSender<(u64, Arc<Event>)>,
     wa_rx: mpsc::UnboundedReceiver<(u64, Arc<Event>)>,
     generation: u64,
-    own_jid: Option<String>,
+    /// This account's bare JIDs: phone number first, then LID.
+    own: Vec<String>,
     syncing: bool,
     pending_notice: Option<String>,
+    media_locks: Locks,
+    calls: Calls,
 }
 
 fn not_ready(what: &str) -> CoreError {
@@ -69,9 +81,11 @@ impl Actor {
             wa_tx,
             wa_rx,
             generation: 0,
-            own_jid: None,
+            own: Vec::new(),
             syncing: false,
             pending_notice: None,
+            media_locks: Locks::default(),
+            calls: Calls::new(),
         }
     }
 
@@ -112,6 +126,11 @@ impl Actor {
                 Some((generation, event)) = self.wa_rx.recv() => {
                     if generation == self.generation {
                         self.protocol_event(&event).await;
+                    }
+                }
+                Some(note) = self.calls.rx.recv() => {
+                    if let Some(ctx) = self.call_ctx() {
+                        self.calls.note(&ctx, note).await;
                     }
                 }
             }
@@ -197,6 +216,7 @@ impl Actor {
             store,
             bot: None,
             client: None,
+            background: None,
         });
         self.emit(CoreEvent::ChatsReset);
         self.emit_unread().await;
@@ -273,9 +293,14 @@ impl Actor {
     /// Stop the bot and close the stores. `final_` also wipes an ephemeral session.
     async fn teardown(&mut self, final_: bool) {
         self.generation += 1;
+        let ctx = self.call_ctx();
+        self.calls.shutdown(ctx.as_ref()).await;
         let Some(mut live) = self.live.take() else {
             return;
         };
+        if let Some(task) = live.background.take() {
+            task.abort();
+        }
         if let Some(bot) = live.bot.take()
             && tokio::time::timeout(SHUTDOWN_GRACE, bot.shutdown())
                 .await
@@ -306,7 +331,7 @@ impl Actor {
         };
         self.teardown(false).await;
         files.wipe();
-        self.own_jid = None;
+        self.own.clear();
         self.syncing = false;
         self.emit(CoreEvent::ChatsReset);
         self.emit(CoreEvent::Unread(0));
@@ -317,7 +342,7 @@ impl Actor {
 
     async fn emit_unread(&self) {
         if let Some(live) = &self.live
-            && let Ok(n) = live.store.total_unread().await
+            && let Ok(n) = live.store.total_unread(now()).await
         {
             self.emit(CoreEvent::Unread(n));
         }
@@ -419,8 +444,155 @@ impl Actor {
                 };
                 let _ = reply.send(result);
             }
-            Cmd::MarkRead(chat, reply) => self.mark_read(chat, reply),
-            Cmd::SendText { chat, text, reply } => self.send_text(chat, text, reply),
+            Cmd::MarkRead(chat, reply) => {
+                let Some(live) = &self.live else {
+                    let _ = reply.send(Err(not_ready("Courier is not linked.")));
+                    return;
+                };
+                let (store, client, events) =
+                    (live.store.clone(), live.client.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    let _ = reply.send(actions::mark_read(store, client, events, chat).await);
+                });
+            }
+            Cmd::SendText {
+                chat,
+                text,
+                reply_to,
+                reply,
+            } => self.spawn(reply, move |ctx| {
+                actions::send_text(ctx, chat, text, reply_to)
+            }),
+            Cmd::React {
+                chat,
+                id,
+                emoji,
+                reply,
+            } => self.spawn(reply, move |ctx| actions::react(ctx, chat, id, emoji)),
+            Cmd::Edit {
+                chat,
+                id,
+                text,
+                reply,
+            } => self.spawn(reply, move |ctx| actions::edit(ctx, chat, id, text)),
+            Cmd::Delete {
+                chat,
+                id,
+                for_everyone,
+                reply,
+            } => self.spawn(reply, move |ctx| {
+                actions::delete(ctx, chat, id, for_everyone)
+            }),
+            Cmd::Forward {
+                chat,
+                id,
+                to,
+                reply,
+            } => self.spawn(reply, move |ctx| actions::forward(ctx, chat, id, to)),
+            Cmd::UpdateChat(patch, reply) => {
+                self.spawn(reply, move |ctx| actions::update_chat(ctx, patch))
+            }
+            Cmd::SetTyping { chat, composing } => {
+                if let Ok(ctx) = self.ctx() {
+                    tokio::spawn(actions::set_typing(ctx.client, chat, composing));
+                }
+            }
+            Cmd::Search {
+                query,
+                limit,
+                reply,
+            } => {
+                let result = match &self.live {
+                    Some(live) => live.store.search(&query, limit).await.map_err(internal),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::MediaThumb { chat, id, reply } => {
+                let result = match &self.live {
+                    Some(live) => Ok(media::thumb(&live.store, &chat, &id).await),
+                    None => Ok(None),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::MediaFile { chat, id, reply } => match self.media_ctx() {
+                Ok(ctx) => {
+                    tokio::spawn(async move {
+                        let _ = reply.send(media::file(ctx, chat, id).await);
+                    });
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+            Cmd::SendMedia(req, reply) => match (self.ctx(), self.media_ctx()) {
+                (Ok(_), Ok(ctx)) => {
+                    tokio::spawn(async move {
+                        let _ = reply.send(media::send(ctx, *req).await);
+                    });
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+            Cmd::CacheInfo(reply) => {
+                let result = self.media_ctx().map(|ctx| media::usage(&ctx.dir));
+                let _ = reply.send(result);
+            }
+            Cmd::ClearCache(reply) => {
+                let result = match self.media_ctx() {
+                    Ok(ctx) => media::clear(&ctx).await,
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallGet(reply) => {
+                let _ = reply.send(Ok(self.calls.info()));
+            }
+            Cmd::CallStart { chat, io, reply } => {
+                let result = match (self.ctx(), self.call_ctx()) {
+                    (Ok(_), Some(ctx)) => self.calls.start(&ctx, chat, io).await,
+                    (Err(e), _) => Err(e),
+                    (_, None) => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallAccept(io, reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.accept(&ctx, io).await,
+                    None => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallDecline(reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.decline(&ctx).await,
+                    None => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallHangup(reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.hangup(&ctx).await,
+                    None => Ok(()),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallMute(muted) => self.calls.mute(muted, &self.events),
+            Cmd::CallsList(limit, reply) => {
+                let result = match &self.live {
+                    Some(live) => live.store.calls(limit).await.map_err(internal),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::Contacts(reply) => {
+                let result = match &self.live {
+                    Some(live) => live.store.contacts().await.map_err(internal),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(result);
+            }
             Cmd::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -512,124 +684,103 @@ impl Actor {
         }
     }
 
-    fn mark_read(&mut self, chat: String, reply: oneshot::Sender<Result<(), CoreError>>) {
-        let Some(live) = &self.live else {
-            let _ = reply.send(Err(not_ready("Courier is not linked.")));
-            return;
-        };
-        let store = live.store.clone();
-        let client = live.client.clone();
-        let events = self.events.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let unread = store.take_unread(&chat).await.map_err(internal)?;
-                if let Ok(chats) = store.chats(Some(std::slice::from_ref(&chat))).await {
-                    let _ = events.try_send(CoreEvent::ChatsUpdated(chats));
-                }
-                if let Ok(n) = store.total_unread().await {
-                    let _ = events.try_send(CoreEvent::Unread(n));
-                }
-                let (Some(client), false) = (client, unread.is_empty()) else {
-                    return Ok(());
-                };
-                let chat_jid: Jid = chat
-                    .parse()
-                    .map_err(|_| CoreError::Invalid("Unknown chat.".into()))?;
-                let is_group = chat.ends_with("@g.us");
-                let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();
-                for (id, sender) in unread {
-                    let key = if is_group { sender } else { String::new() };
-                    by_sender.entry(key).or_default().push(id);
-                }
-                for (sender, ids) in by_sender {
-                    let sender_jid: Option<Jid> = if sender.is_empty() {
-                        None
-                    } else {
-                        sender.parse().ok()
-                    };
-                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    if let Err(e) = client
-                        .mark_as_read(&chat_jid, sender_jid.as_ref(), &refs)
-                        .await
-                    {
-                        // Local state is already cleared; the phone catches up later.
-                        tracing::warn!(error = %e, chat = %Redacted(&chat), "read receipt failed");
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            let _ = reply.send(result);
-        });
-    }
-
-    fn send_text(
-        &mut self,
-        chat: String,
-        text: String,
-        reply: oneshot::Sender<Result<ChatMessage, CoreError>>,
-    ) {
+    /// Context for a network action; only while connected (or reconnecting).
+    fn ctx(&self) -> Result<Ctx, CoreError> {
         let ready = matches!(
             self.state,
             SessionState::Online { .. } | SessionState::Offline { retrying: true, .. }
         );
-        let (Some(live), true) = (&self.live, ready) else {
-            let _ = reply.send(Err(not_ready("Courier is not connected.")));
-            return;
-        };
-        let Some(client) = live.client.clone() else {
-            let _ = reply.send(Err(not_ready("Courier is not connected.")));
-            return;
-        };
-        let to: Jid = match chat.parse() {
-            Ok(jid) => jid,
-            Err(_) => {
-                let _ = reply.send(Err(CoreError::Invalid("Unknown chat.".into())));
-                return;
+        match (&self.live, ready) {
+            (Some(live), true) => match &live.client {
+                Some(client) => Ok(Ctx {
+                    store: live.store.clone(),
+                    client: client.clone(),
+                    events: self.events.clone(),
+                    own: self.own.clone(),
+                }),
+                None => Err(not_ready("Courier is not connected.")),
+            },
+            _ => Err(not_ready("Courier is not connected.")),
+        }
+    }
+
+    fn call_ctx(&self) -> Option<CallCtx> {
+        let live = self.live.as_ref()?;
+        Some(CallCtx {
+            client: live.client.clone()?,
+            store: live.store.clone(),
+            events: self.events.clone(),
+        })
+    }
+
+    /// Media work needs the stores, and the client only to download.
+    fn media_ctx(&self) -> Result<MediaCtx, CoreError> {
+        let live = self
+            .live
+            .as_ref()
+            .ok_or_else(|| not_ready("Courier is not linked."))?;
+        Ok(MediaCtx {
+            store: live.store.clone(),
+            client: live.client.clone(),
+            events: self.events.clone(),
+            dir: self.paths.media(live.storage == Storage::Ephemeral),
+            locks: self.media_locks.clone(),
+        })
+    }
+
+    /// Run an action in its own task and answer when it finishes.
+    fn spawn<T, F, Fut>(&self, reply: oneshot::Sender<Result<T, CoreError>>, f: F)
+    where
+        T: Send + 'static,
+        F: FnOnce(Ctx) -> Fut,
+        Fut: std::future::Future<Output = Result<T, CoreError>> + Send + 'static,
+    {
+        match self.ctx() {
+            Ok(ctx) => {
+                let fut = f(ctx);
+                tokio::spawn(async move {
+                    let _ = reply.send(fut.await);
+                });
             }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    fn own_from_client(&mut self) {
+        let Some(client) = self.live.as_ref().and_then(|l| l.client.clone()) else {
+            return;
         };
-        let store = live.store.clone();
+        let own: Vec<String> = [client.pn(), client.lid()]
+            .into_iter()
+            .flatten()
+            .map(|j| extract::bare(&j))
+            .collect();
+        if !own.is_empty() {
+            self.own = own;
+        }
+    }
+
+    fn start_background(&mut self) {
+        let ephemeral = self.storage() == Some(Storage::Ephemeral);
+        let dir = self.paths.avatars(ephemeral);
         let events = self.events.clone();
-        let own = self.own_jid.clone().unwrap_or_else(|| "me".into());
-        tokio::spawn(async move {
-            let result = async {
-                let sent = client.send_text(to, text.clone()).await.map_err(|e| {
-                    tracing::warn!(error = %e, chat = %Redacted(&chat), "send failed");
-                    CoreError::Failed(
-                        "WhatsApp didn't accept the message. Check the connection and try again."
-                            .into(),
-                    )
-                })?;
-                let row = NewMessage {
-                    chat: chat.clone(),
-                    id: sent.message_id,
-                    sender: own,
-                    from_me: true,
-                    ts: whatsapp_rust::wacore::time::now_secs_u64()
-                        .try_into()
-                        .unwrap_or(i64::MAX),
-                    kind: MessageKind::Text,
-                    body: Some(text),
-                    status: MessageStatus::Sent,
-                };
-                store
-                    .insert_messages(std::slice::from_ref(&row), false)
-                    .await
-                    .map_err(internal)?;
-                let message = store
-                    .message(&row.chat, &row.id)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| internal("sent message vanished"))?;
-                let _ = events.try_send(CoreEvent::MessagesAdded(vec![message.clone()]));
-                if let Ok(chats) = store.chats(Some(std::slice::from_ref(&chat))).await {
-                    let _ = events.try_send(CoreEvent::ChatsUpdated(chats));
-                }
-                Ok(message)
-            }
-            .await;
-            let _ = reply.send(result);
-        });
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.background.is_some() {
+            return;
+        }
+        let Some(client) = live.client.clone() else {
+            return;
+        };
+        live.background = Some(tokio::spawn(background::run(
+            live.store.clone(),
+            client,
+            events,
+            dir,
+        )));
     }
 
     // ---- Protocol events ---------------------------------------------------
@@ -691,7 +842,7 @@ impl Actor {
             }
             Event::PairSuccess(ok) => {
                 self.pending_notice = None;
-                self.own_jid = Some(extract::bare(&ok.id));
+                self.own = vec![extract::bare(&ok.id), extract::bare(&ok.lid)];
                 self.syncing = true;
                 self.set_state(SessionState::Connecting {
                     storage,
@@ -699,18 +850,12 @@ impl Actor {
                 });
             }
             Event::Connected(_) => {
-                if let Some(pn) = self
-                    .live
-                    .as_ref()
-                    .and_then(|l| l.client.as_ref())
-                    .and_then(|c| c.pn())
-                {
-                    self.own_jid = Some(extract::bare(&pn));
-                }
+                self.own_from_client();
                 self.set_state(SessionState::Online {
                     storage,
                     syncing: self.syncing,
                 });
+                self.start_background();
             }
             Event::Disconnected(d) => {
                 tracing::info!(reason = ?d.reason, "disconnected");
@@ -766,7 +911,89 @@ impl Actor {
             Event::Receipt(receipt) => self.receipt(receipt).await,
             Event::MarkChatAsReadUpdate(update) => {
                 if update.action.read == Some(true) {
-                    self.clear_unread(&extract::bare(&update.jid)).await;
+                    let chat = self.canonical(&extract::bare(&update.jid)).await;
+                    self.clear_unread(&chat).await;
+                }
+            }
+            Event::ArchiveUpdate(u) => {
+                let chat = self.canonical(&extract::bare(&u.jid)).await;
+                self.chat_flags(&chat, u.action.archived, None, None).await;
+            }
+            Event::PinUpdate(u) => {
+                let chat = self.canonical(&extract::bare(&u.jid)).await;
+                self.chat_flags(&chat, None, u.action.pinned, None).await;
+            }
+            Event::MuteUpdate(u) => {
+                let chat = self.canonical(&extract::bare(&u.jid)).await;
+                let until = match (u.action.muted, u.action.mute_end_timestamp) {
+                    (Some(false), _) => 0,
+                    (_, Some(ts)) => normalize_mute(ts),
+                    (Some(true), None) => -1,
+                    (None, None) => return,
+                };
+                self.chat_flags(&chat, None, None, Some(until)).await;
+            }
+            Event::DeleteMessageForMeUpdate(u) => {
+                let chat = self.canonical(&extract::bare(&u.chat_jid)).await;
+                if let Some(live) = &self.live
+                    && live
+                        .store
+                        .delete_message(&chat, &u.message_id)
+                        .await
+                        .unwrap_or(false)
+                {
+                    self.emit(CoreEvent::MessagesRemoved {
+                        chat: chat.clone(),
+                        ids: vec![u.message_id.clone()],
+                    });
+                    self.emit_chats(&[chat]).await;
+                }
+            }
+            Event::ChatPresence(p) => {
+                let chat = self.canonical(&extract::bare(&p.source.chat)).await;
+                let sender = self.canonical(&extract::bare(&p.source.sender)).await;
+                if p.source.is_from_me {
+                    return;
+                }
+                let sender_name = match &self.live {
+                    Some(live) => live
+                        .store
+                        .chats(Some(std::slice::from_ref(&sender)))
+                        .await
+                        .ok()
+                        .and_then(|c| c.into_iter().next())
+                        .map(|c| c.name),
+                    None => None,
+                };
+                self.emit(CoreEvent::Typing {
+                    chat,
+                    sender,
+                    sender_name,
+                    composing: matches!(
+                        p.state,
+                        whatsapp_rust::types::presence::ChatPresence::Composing
+                    ),
+                });
+            }
+            Event::GroupUpdate(g) => {
+                // Subject changes and the like: refetch the name in the background.
+                let jid = extract::bare(&g.group_jid);
+                if let Ok(ctx) = self.ctx() {
+                    tokio::spawn(async move {
+                        let Ok(parsed) = jid.parse::<Jid>() else {
+                            return;
+                        };
+                        if let Ok(meta) = ctx.client.groups().get_metadata(&parsed).await
+                            && ctx
+                                .store
+                                .set_chat_name(&jid, &meta.subject)
+                                .await
+                                .unwrap_or(false)
+                            && let Ok(chats) = ctx.store.chats(Some(&[jid])).await
+                        {
+                            let _ = ctx.events.try_send(CoreEvent::ChatsUpdated(chats));
+                        }
+                    });
                 }
             }
             Event::ContactUpdate(update) => self.contact_name(update).await,
@@ -777,6 +1004,17 @@ impl Actor {
                 }
             }
             Event::HistorySync(sync) => self.ingest_history(sync).await,
+            Event::IncomingCall(ic) => {
+                let peer = self.canonical(&calls::peer_of(ic)).await;
+                if let Some(ctx) = self.call_ctx() {
+                    self.calls.signal(&ctx, ic, peer).await;
+                }
+            }
+            Event::CallEndedElsewhere(e) => {
+                if let Some(ctx) = self.call_ctx() {
+                    self.calls.elsewhere(&ctx, &e.call_id).await;
+                }
+            }
             Event::OfflineSyncCompleted(_) => {
                 self.syncing = false;
                 if let SessionState::Online { storage, .. } = self.state {
@@ -806,48 +1044,223 @@ impl Actor {
         });
     }
 
-    async fn ingest_live(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
-        let Some(live) = &self.live else { return };
-        let mut rows = Vec::with_capacity(batch.messages.len());
-        for inbound in batch.messages.iter() {
-            let info = &inbound.info;
-            if !info.source.is_from_me && !info.push_name.is_empty() {
-                let _ = live
-                    .store
-                    .set_contact(&extract::bare(&info.source.sender), &info.push_name)
-                    .await;
-            }
-            if let Some(row) = extract::from_live(&inbound.message, info) {
-                rows.push(row);
-            }
+    /// The phone-number JID for a LID when known.
+    async fn canonical(&self, jid: &str) -> String {
+        match &self.live {
+            Some(live) => live
+                .store
+                .canonical(jid)
+                .await
+                .unwrap_or_else(|_| jid.to_owned()),
+            None => jid.to_owned(),
         }
-        if rows.is_empty() {
+    }
+
+    /// Learn a LID/phone-number pair; a merge reloads the chat list.
+    async fn alias(&self, a: Option<&str>, b: Option<&str>) {
+        let (Some(a), Some(b), Some(live)) = (a, b, &self.live) else {
+            return;
+        };
+        let (lid, pn) = if a.ends_with("@lid") { (a, b) } else { (b, a) };
+        if live.store.set_alias(lid, pn).await.unwrap_or(false) {
+            self.emit(CoreEvent::ChatsReset);
+        }
+    }
+
+    async fn chat_flags(
+        &self,
+        chat: &str,
+        archived: Option<bool>,
+        pinned: Option<bool>,
+        muted_until: Option<i64>,
+    ) {
+        let Some(live) = &self.live else { return };
+        if live
+            .store
+            .set_chat_flags(chat, archived, pinned, muted_until)
+            .await
+            .unwrap_or(false)
+        {
+            self.emit_chats(&[chat.to_owned()]).await;
+            self.emit_unread().await;
+        }
+    }
+
+    async fn ingest_live(&mut self, batch: &whatsapp_rust::types::events::MessageBatch) {
+        if self.live.is_none() {
             return;
         }
-        let (added, chats) = match live.store.insert_messages(&rows, true).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, "could not store messages");
-                return;
+        let mut ops = Vec::with_capacity(batch.messages.len());
+        for inbound in batch.messages.iter() {
+            let info = &inbound.info;
+            let src = &info.source;
+            // Addressing can name a person by LID with the phone number alongside.
+            let sender_alt = src.sender_alt.as_ref().map(extract::bare);
+            let recipient_alt = src.recipient_alt.as_ref().map(extract::bare);
+            self.alias(Some(&extract::bare(&src.sender)), sender_alt.as_deref())
+                .await;
+            if !src.is_group {
+                self.alias(Some(&extract::bare(&src.chat)), recipient_alt.as_deref())
+                    .await;
             }
-        };
-        let mut messages: Vec<ChatMessage> = Vec::with_capacity(added.len());
-        for m in &added {
-            if let Ok(Some(msg)) = live.store.message(&m.chat, &m.id).await {
-                messages.push(msg);
+            let Some(live) = &self.live else { return };
+            if !src.is_from_me && !info.push_name.is_empty() {
+                let sender = self.canonical(&extract::bare(&src.sender)).await;
+                let _ = live.store.set_contact(&sender, &info.push_name).await;
+            }
+            if let Some(op) = extract::from_live(&inbound.message, info, &self.own) {
+                ops.push(op);
             }
         }
-        if !messages.is_empty() {
-            self.emit(CoreEvent::MessagesAdded(messages));
+        self.apply(ops, true).await;
+    }
+
+    /// Apply inbound operations and announce what changed. `live` marks real-time
+    /// traffic, which counts as unread and may notify.
+    async fn apply(&mut self, ops: Vec<Inbound>, live_traffic: bool) {
+        let Some(live) = &self.live else { return };
+        let store = live.store.clone();
+        let mut rows = Vec::new();
+        let mut updated: Vec<(String, String)> = Vec::new();
+        let mut touched: Vec<String> = Vec::new();
+        for op in ops {
+            match op {
+                Inbound::Message(mut m) => {
+                    m.chat = self.canonical(&m.chat).await;
+                    m.sender = self.canonical(&m.sender).await;
+                    if let Some(q) = m.quote.as_mut()
+                        && let Some(s) = q.sender.as_mut()
+                    {
+                        *s = self.canonical(s).await;
+                    }
+                    rows.push(*m);
+                }
+                Inbound::Edit { chat, id, body } => {
+                    let chat = self.canonical(&chat).await;
+                    if store
+                        .apply_edit(&chat, &id, body.as_deref())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        touched.push(chat.clone());
+                        updated.push((chat, id));
+                    }
+                }
+                Inbound::Revoke { chat, id } => {
+                    let chat = self.canonical(&chat).await;
+                    if store.revoke(&chat, &id).await.unwrap_or(false) {
+                        touched.push(chat.clone());
+                        updated.push((chat, id));
+                    }
+                }
+                Inbound::Reaction {
+                    chat,
+                    target,
+                    sender,
+                    emoji,
+                    ts,
+                } => {
+                    let chat = self.canonical(&chat).await;
+                    let sender = self.canonical(&sender).await;
+                    if store
+                        .set_reaction(&chat, &target, &sender, &emoji, ts)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        updated.push((chat, target));
+                    }
+                }
+            }
         }
-        self.emit_chats(&chats).await;
+
+        if !rows.is_empty() {
+            match store.insert_messages(&rows, live_traffic).await {
+                Ok((added, chats)) => {
+                    let mut messages: Vec<ChatMessage> = Vec::with_capacity(added.len());
+                    for m in &added {
+                        if let Ok(Some(msg)) = store.message(&m.chat, &m.id).await {
+                            messages.push(msg);
+                        }
+                    }
+                    if live_traffic {
+                        self.notify(&store, &added).await;
+                    }
+                    if !messages.is_empty() {
+                        self.emit(CoreEvent::MessagesAdded(messages));
+                    }
+                    touched.extend(chats);
+                }
+                Err(e) => tracing::error!(error = %e, "could not store messages"),
+            }
+        }
+        if !updated.is_empty() {
+            let mut messages = Vec::new();
+            for (chat, id) in updated {
+                if let Ok(Some(m)) = store.message(&chat, &id).await
+                    && !messages
+                        .iter()
+                        .any(|x: &ChatMessage| x.chat == m.chat && x.id == m.id)
+                {
+                    messages.push(m);
+                }
+            }
+            self.emit(CoreEvent::MessagesUpdated(messages));
+        }
+        touched.sort();
+        touched.dedup();
+        self.emit_chats(&touched).await;
         self.emit_unread().await;
+    }
+
+    /// One notification per chat for new incoming messages, unless muted or archived.
+    async fn notify(&self, store: &Store, added: &[NewMessage]) {
+        let mut per_chat: Vec<(&str, Vec<&NewMessage>)> = Vec::new();
+        for m in added.iter().filter(|m| !m.from_me) {
+            match per_chat.iter_mut().find(|(c, _)| *c == m.chat) {
+                Some((_, list)) => list.push(m),
+                None => per_chat.push((&m.chat, vec![m])),
+            }
+        }
+        let now = now();
+        for (chat, list) in per_chat {
+            let Ok(Some(meta)) = store.chat_meta(chat, now).await else {
+                continue;
+            };
+            if meta.muted || meta.archived {
+                continue;
+            }
+            let Some(last) = list.last() else { continue };
+            let sender_name = if meta.is_group {
+                store
+                    .message(chat, &last.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.sender_name)
+                    .or_else(|| Some(crate::store::fallback_name(&last.sender)))
+            } else {
+                None
+            };
+            let preview = match (kind_label(last.kind), last.body.clone()) {
+                (None, Some(text)) => text,
+                (Some(label), Some(c)) if !c.is_empty() => format!("{label}: {c}"),
+                (Some(label), _) => label.to_owned(),
+                (None, None) => String::new(),
+            };
+            self.emit(CoreEvent::Notify(Notification {
+                chat: chat.to_owned(),
+                chat_name: meta.name,
+                is_group: meta.is_group,
+                sender_name,
+                preview,
+                count: list.len(),
+            }));
+        }
     }
 
     /// Address-book name from app-state sync. The same person can appear under
     /// a phone-number JID and a LID, so the name is stored for every alias.
     async fn contact_name(&mut self, update: &whatsapp_rust::types::events::ContactUpdate) {
-        let Some(live) = &self.live else { return };
         let action = &update.action;
         let Some(name) = action
             .full_name
@@ -857,6 +1270,9 @@ impl Actor {
         else {
             return;
         };
+        self.alias(action.lid_jid.as_deref(), action.pn_jid.as_deref())
+            .await;
+        let Some(live) = &self.live else { return };
         let mut jids = vec![extract::bare(&update.jid)];
         for alias in [&action.pn_jid, &action.lid_jid].into_iter().flatten() {
             let alias = extract::strip_device(alias);
@@ -876,7 +1292,7 @@ impl Actor {
     }
 
     async fn receipt(&mut self, receipt: &whatsapp_rust::types::events::Receipt) {
-        let chat = extract::bare(&receipt.source.chat);
+        let chat = self.canonical(&extract::bare(&receipt.source.chat)).await;
         match receipt.r#type {
             ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
                 self.clear_unread(&chat).await;
@@ -926,8 +1342,16 @@ impl Actor {
             tracing::warn!("history sync chunk could not be decoded");
             return;
         };
-        let own = self.own_jid.clone();
+        let own = self.own.clone();
         let mut messages = 0usize;
+        for m in &history.phone_number_to_lid_mappings {
+            if let (Some(pn), Some(lid)) = (&m.pn_jid, &m.lid_jid) {
+                let _ = live
+                    .store
+                    .set_alias(&extract::strip_device(lid), &extract::strip_device(pn))
+                    .await;
+            }
+        }
         for p in &history.pushnames {
             if let (Some(id), Some(name)) = (&p.id, &p.pushname) {
                 let _ = live
@@ -936,8 +1360,10 @@ impl Actor {
                     .await;
             }
         }
+        let mut reactions = Vec::new();
         for conv in &history.conversations {
             let jid = extract::strip_device(&conv.id);
+            let jid = live.store.canonical(&jid).await.unwrap_or(jid);
             if extract::is_hidden_chat(&jid) {
                 continue;
             }
@@ -947,23 +1373,58 @@ impl Actor {
                 .or(conv.last_msg_timestamp)
                 .and_then(|t| i64::try_from(t).ok())
                 .unwrap_or(0);
+            let muted_until = conv
+                .mute_end_time
+                .and_then(|t| i64::try_from(t).ok())
+                .map(normalize_mute)
+                .unwrap_or(0);
             if let Err(e) = live
                 .store
-                .upsert_chat(&jid, name, jid.ends_with("@g.us"), conv.unread_count, ts)
+                .upsert_chat(
+                    &jid,
+                    name,
+                    jid.ends_with("@g.us"),
+                    conv.unread_count,
+                    ts,
+                    conv.archived.unwrap_or(false),
+                    conv.pinned.unwrap_or(0) > 0,
+                    muted_until,
+                )
                 .await
             {
                 tracing::warn!(error = %e, "could not store chat");
                 continue;
             }
-            let rows: Vec<NewMessage> = conv
+            let webs: Vec<_> = conv
                 .messages
                 .iter()
                 .filter_map(|m| m.message.as_option())
-                .filter_map(|web| extract::from_history(&jid, own.as_deref(), web))
+                .collect();
+            for web in &webs {
+                reactions.extend(extract::history_reactions(&jid, web));
+            }
+            let rows: Vec<NewMessage> = webs
+                .iter()
+                .filter_map(|web| extract::from_history(&jid, &own, web))
                 .collect();
             match live.store.insert_messages(&rows, false).await {
                 Ok((added, _)) => messages += added.len(),
                 Err(e) => tracing::warn!(error = %e, "could not store history"),
+            }
+        }
+        for r in reactions {
+            if let Inbound::Reaction {
+                chat,
+                target,
+                sender,
+                emoji,
+                ts,
+            } = r
+            {
+                let _ = live
+                    .store
+                    .set_reaction(&chat, &target, &sender, &emoji, ts)
+                    .await;
             }
         }
         tracing::info!(
@@ -983,6 +1444,19 @@ impl Actor {
                 syncing: self.syncing,
             });
         }
+    }
+}
+
+/// Mute ends arrive in seconds or milliseconds, and "always" as -1 or a far
+/// future. Normalise to unix seconds, `-1` for always, `0` for not muted.
+fn normalize_mute(ts: i64) -> i64 {
+    let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    if ts < 0 || secs > now() + 20 * 365 * 24 * 3600 {
+        -1
+    } else if secs <= now() {
+        0
+    } else {
+        secs
     }
 }
 
@@ -1025,6 +1499,16 @@ fn state_name(state: &SessionState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mute_normalisation() {
+        let soon = now() + 3600;
+        assert_eq!(normalize_mute(soon), soon);
+        assert_eq!(normalize_mute(soon * 1000), soon);
+        assert_eq!(normalize_mute(-1), -1);
+        assert_eq!(normalize_mute(i64::MAX / 2), -1);
+        assert_eq!(normalize_mute(5), 0);
+    }
 
     #[test]
     fn qr_matrix_is_square() {

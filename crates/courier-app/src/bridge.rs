@@ -52,7 +52,7 @@ pub fn install(shell: &Rc<Shell>, manager: &webkit::UserContentManager) {
 }
 
 enum Step {
-    Done(ResponseEnvelope),
+    Done(Box<ResponseEnvelope>),
     Core(u32, Request),
 }
 
@@ -70,12 +70,12 @@ fn send(
 
 fn handle(shell: &Shell, value: &javascriptcore::Value) -> Step {
     Step::Done(match check(shell, value) {
-        Ok((id, request)) if request.is_core() => return Step::Core(id, request),
-        Ok((id, request)) => match dispatch(shell, request) {
+        Ok((id, request)) if request.is_async() => return Step::Core(id, request),
+        Ok((id, request)) => Box::new(match dispatch(shell, request) {
             Ok(response) => ResponseEnvelope::ok(id, response),
             Err(e) => ResponseEnvelope::err(id, e),
-        },
-        Err(envelope) => *envelope,
+        }),
+        Err(envelope) => envelope,
     })
 }
 
@@ -125,7 +125,7 @@ fn core_error(e: CoreError) -> IpcError {
 }
 
 /// Requests served by the messaging core, answered asynchronously.
-async fn core_dispatch(shell: &Shell, request: Request) -> Result<Response, IpcError> {
+async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, IpcError> {
     let Some(core) = shell.core() else {
         return Err(IpcError::new(
             ErrorCode::NotReady,
@@ -149,7 +149,10 @@ async fn core_dispatch(shell: &Shell, request: Request) -> Result<Response, IpcE
         Request::SessionLogout => done(core.logout().await),
         Request::SessionReset => done(core.reset().await),
         Request::ChatsList => core.chats().await.map(Response::Chats).map_err(core_error),
-        Request::ChatsMarkRead { chat } => done(core.mark_read(chat).await),
+        Request::ChatsMarkRead { chat } => {
+            shell.withdraw_notification(&chat);
+            done(core.mark_read(chat).await)
+        }
         Request::MessagesList {
             chat,
             before,
@@ -159,11 +162,130 @@ async fn core_dispatch(shell: &Shell, request: Request) -> Result<Response, IpcE
             .await
             .map(Response::Messages)
             .map_err(core_error),
-        Request::MessagesSendText { chat, text } => core
-            .send_text(chat, text)
+        Request::MessagesSendText {
+            chat,
+            text,
+            reply_to,
+        } => core
+            .send_text(chat, text, reply_to)
             .await
-            .map(Response::Message)
+            .map(|m| Response::Message(Box::new(m)))
             .map_err(core_error),
+        Request::MessagesReact { chat, id, emoji } => done(core.react(chat, id, emoji).await),
+        Request::MessagesEdit { chat, id, text } => done(core.edit(chat, id, text).await),
+        Request::MessagesDelete {
+            chat,
+            id,
+            for_everyone,
+        } => done(core.delete(chat, id, for_everyone).await),
+        Request::MessagesForward { chat, id, to } => done(core.forward(chat, id, to).await),
+        Request::ChatsSetTyping { chat, composing } => {
+            core.set_typing(chat, composing);
+            Ok(Response::Done)
+        }
+        Request::ChatsUpdate(patch) => done(core.update_chat(patch).await),
+        Request::SearchMessages { query, limit } => core
+            .search(query, limit)
+            .await
+            .map(Response::Search)
+            .map_err(core_error),
+        Request::ContactsList => core
+            .contacts()
+            .await
+            .map(Response::Contacts)
+            .map_err(core_error),
+        Request::MediaDownload { chat, id } => core
+            .media_file(chat, id)
+            .await
+            .map(|_| Response::Done)
+            .map_err(core_error),
+        Request::MediaSave { chat, id } => {
+            let file = core.media_file(chat, id).await.map_err(core_error)?;
+            match crate::attach::save(shell, file).await {
+                Ok(true) => {
+                    shell.notice("Saved.");
+                    Ok(Response::Done)
+                }
+                Ok(false) => Ok(Response::Done),
+                Err(e) => Err(IpcError::new(ErrorCode::Failed, e)),
+            }
+        }
+        Request::MediaOpen { chat, id } => {
+            let file = core.media_file(chat, id).await.map_err(core_error)?;
+            crate::attach::open(shell, file)
+                .await
+                .map(|()| Response::Done)
+                .map_err(|e| IpcError::new(ErrorCode::Failed, e))
+        }
+        Request::MediaPick => Ok(Response::Picked(crate::attach::pick(shell).await)),
+        Request::MediaDiscard { tokens } => {
+            tokens.iter().for_each(|t| crate::media::forget(t));
+            Ok(Response::Done)
+        }
+        Request::MediaSend {
+            chat,
+            token,
+            caption,
+            as_document,
+        } => {
+            let Some(picked) = crate::media::picked(&token) else {
+                return Err(IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    "That file is no longer selected.",
+                ));
+            };
+            let req = crate::attach::send_request(chat, picked, caption, as_document).await;
+            let sent = core.send_media(req).await.map_err(core_error)?;
+            crate::media::forget(&token);
+            Ok(Response::Message(Box::new(sent)))
+        }
+        Request::MediaCacheInfo => core
+            .cache_info()
+            .await
+            .map(Response::Cache)
+            .map_err(core_error),
+        Request::MediaClearCache => done(core.clear_cache().await),
+        Request::VoiceStart { chat } => {
+            let dir = glib::user_runtime_dir().join(crate::APP_DIR);
+            crate::voice::start(shell, chat, dir)
+                .map(|()| Response::Done)
+                .map_err(|e| IpcError::new(ErrorCode::Failed, e))
+        }
+        Request::CallGet => core.call().await.map(Response::Call).map_err(core_error),
+        Request::CallStart { chat } => crate::call_ctl::start(shell, chat)
+            .await
+            .map(|info| Response::Call(Some(info))),
+        Request::CallAccept => crate::call_ctl::accept(shell)
+            .await
+            .map(|()| Response::Done),
+        Request::CallDecline => crate::call_ctl::decline(shell)
+            .await
+            .map(|()| Response::Done),
+        Request::CallHangup => crate::call_ctl::hangup(shell)
+            .await
+            .map(|()| Response::Done),
+        Request::CallMute { muted } => {
+            core.call_mute(muted);
+            Ok(Response::Done)
+        }
+        Request::CallsList { limit } => core
+            .calls(limit)
+            .await
+            .map(Response::Calls)
+            .map_err(core_error),
+        Request::AudioDevices => {
+            let (input, output) = shell.audio_devices();
+            Ok(Response::Devices(crate::call_audio::devices(input, output)))
+        }
+        Request::AudioSelect { input, output } => {
+            shell.select_audio(input, output);
+            let (input, output) = shell.audio_devices();
+            Ok(Response::Devices(crate::call_audio::devices(input, output)))
+        }
+        Request::VoiceStop { cancel } => crate::voice::stop(shell, cancel)
+            .await
+            .map(|()| Response::Done)
+            .map_err(|e| IpcError::new(ErrorCode::Failed, e)),
         Request::AppInfo
         | Request::SettingsGet
         | Request::SettingsUpdate(_)

@@ -16,7 +16,7 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 /// Mirrors the meta CSP in index.html; the header is authoritative.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
-    img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; \
+    img-src 'self' data: blob: courier-media:; media-src courier-media:; font-src 'self'; connect-src 'none'; object-src 'none'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub fn lookup(uri: &str) -> Option<&'static Asset> {

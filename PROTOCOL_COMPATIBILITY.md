@@ -71,8 +71,8 @@ is far stronger than having no evidence.
 
 | Item | Status | Evidence |
 | --- | --- | --- |
-| 1:1 voice call signalling | API present, unverified | `SRC` `src/voip`, events `IncomingCall`, `MissedCall`, `CallEndedElsewhere` |
-| Audio media path | API present, unverified | `SRC` `call_pcm`, `accept_pcm`; feature `voip` = `voip-mlow` + `voip-libopus`. The app supplies and consumes PCM |
+| 1:1 voice call signalling | Supported and verified (2026-11-06) | `SRC` `src/voip`, events `IncomingCall`, `MissedCall`, `CallEndedElsewhere` |
+| Audio media path | Supported and verified (2026-11-06): PCM frames over MLOW, peer Opus escape decoded | `SRC` `call_pcm`, `accept_pcm`; feature `voip` = `voip-mlow` + `voip-libopus`. The app supplies and consumes PCM |
 | 1:1 video | Partially supported | `SRC` `start_video`, `accept_video`, `stop_video`. `DOC`: "Video takes application-supplied H.264 frames". Encoder and decoder are ours |
 | Group calls | Unknown | `DOC` claims support; `EXT` oxidezap: "Group calls … drawn but disabled" |
 | Screen sharing | API present, unverified | `SRC` `start_screen_share`, `stop_screen_share`. Capture on Wayland needs xdg-desktop-portal ScreenCast via PipeWire |
@@ -114,4 +114,7 @@ test number.
 | 2026-11-06 | Send and receive text | owner's spare number | Supported and verified |
 | 2026-11-06 | Delivery and read receipts | owner's spare number | Supported and verified. Ticks moved from sent to delivered to read |
 | 2026-11-06 | Contact names (app state `ContactAction`) | owner's spare number | Events were ignored in the first build. Handling added; re-verification pending |
+| 2026-11-06 | Media send: JPEG, MP3, voice note (Opus/Ogg `ptt`), files | owner's spare number | Supported and verified |
+| 2026-11-06 | Media send: 26 MB FLAC as `AudioMessage` | owner's spare number | Not delivered. Such files are now sent as documents |
+| 2026-11-06 | 1:1 voice call, outgoing and incoming (MLOW/PCM, relay) | owner's spare number | Supported and verified. About 0.1 s from offer to relay; two-way audio with echo cancellation |
 | 2026-11-06 | QR pairing: link and reconnect (earlier UI test) | unconfirmed (QR scanned during a UI test) | `PairSuccess` and history-sync events arrived. On the next launch the server answered `LoggedOut`. Likely cause: the test closed the app about 6 s after pairing, before the first login finished. Retest pending |

@@ -8,7 +8,7 @@ use webkit::{
     prelude::*,
 };
 
-use crate::{bridge, config::Config, desktop, scheme, tray};
+use crate::{bridge, config::Config, desktop, media, scheme, tray};
 
 pub struct Shell {
     pub app: adw::Application,
@@ -20,14 +20,17 @@ pub struct Shell {
     tray: RefCell<Option<tray::Handle>>,
     core: RefCell<Option<courier_core::Core>>,
     unread: std::cell::Cell<u32>,
+    inhibit: std::cell::Cell<Option<u32>>,
 }
 
 impl Shell {
     pub fn new(app: &adw::Application, config: Config) -> Rc<Self> {
         let context = webkit::WebContext::new();
         context.register_uri_scheme(scheme::SCHEME, scheme::handle);
+        context.register_uri_scheme(media::SCHEME, media::handle);
         if let Some(security) = context.security_manager() {
             security.register_uri_scheme_as_secure(scheme::SCHEME);
+            security.register_uri_scheme_as_secure(media::SCHEME);
         }
         context.set_cache_model(webkit::CacheModel::DocumentViewer);
 
@@ -95,9 +98,11 @@ impl Shell {
             tray: RefCell::new(None),
             core: RefCell::new(None),
             unread: std::cell::Cell::new(0),
+            inhibit: std::cell::Cell::new(None),
         });
 
         bridge::install(&shell, &manager);
+        shell.install_drop_target();
         shell.connect_web_signals();
         shell.connect_window_signals();
         shell.apply_appearance();
@@ -167,8 +172,86 @@ impl Shell {
                 self.set_unread(count);
                 return;
             }
+            C::MessagesUpdated(messages) => Event::MessagesUpdated { messages },
+            C::MessagesRemoved { chat, ids } => Event::MessagesRemoved { chat, ids },
+            C::Typing {
+                chat,
+                sender,
+                sender_name,
+                composing,
+            } => Event::ChatTyping {
+                chat,
+                sender,
+                sender_name,
+                composing,
+            },
+            C::Notify(n) => {
+                self.notify(&n);
+                return;
+            }
+            C::Call(call) => {
+                crate::call_ctl::changed(self, call);
+                return;
+            }
+            C::CallsUpdated => Event::CallsUpdated,
         };
         bridge::emit(&self.web, event);
+    }
+
+    fn notification_id(chat: &str) -> String {
+        // Opaque per chat, so a newer message replaces the older notification.
+        format!("chat-{}", courier_core::store::avatar_token(chat))
+    }
+
+    /// A desktop notification for new messages, unless the window is in front.
+    fn notify(&self, n: &courier_core::Notification) {
+        if self.window.is_active() {
+            return;
+        }
+        let previews = self.config.borrow().message_previews;
+        let body = if !previews {
+            match n.count {
+                1 => "New message".to_owned(),
+                c => format!("{c} new messages"),
+            }
+        } else {
+            match (&n.sender_name, n.count) {
+                (Some(sender), 1) => format!("{sender}: {}", n.preview),
+                (Some(sender), c) => format!("{sender}: {} (+{} more)", n.preview, c - 1),
+                (None, 1) => n.preview.clone(),
+                (None, c) => format!("{} (+{} more)", n.preview, c - 1),
+            }
+        };
+        let title = if previews {
+            n.chat_name.as_str()
+        } else {
+            "Courier"
+        };
+        let notification = gio::Notification::new(title);
+        notification.set_body(Some(&body));
+        notification.set_icon(&gio::ThemedIcon::new(crate::APP_ID));
+        let target = n.chat.to_variant();
+        notification.set_default_action_and_target_value("app.open-chat", Some(&target));
+        notification.add_button_with_target_value("Reply", "app.open-chat", Some(&target));
+        notification.add_button_with_target_value("Mark as Read", "app.mark-read", Some(&target));
+        self.app
+            .send_notification(Some(&Self::notification_id(&n.chat)), &notification);
+    }
+
+    pub fn withdraw_notification(&self, chat: &str) {
+        self.app.withdraw_notification(&Self::notification_id(chat));
+    }
+
+    /// Bring the window up on a chat (notification click).
+    pub fn open_chat(&self, chat: &str) {
+        self.withdraw_notification(chat);
+        self.present();
+        bridge::emit(
+            &self.web,
+            Event::ChatOpen {
+                chat: chat.to_owned(),
+            },
+        );
     }
 
     fn set_unread(&self, count: u32) {
@@ -283,6 +366,68 @@ impl Shell {
             config.window_height = h;
         }
         config.save();
+    }
+
+    /// Files dropped anywhere on the window become attachments for the open chat.
+    fn install_drop_target(self: &Rc<Self>) {
+        let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        // Capture phase: WebKit would otherwise take the drop and try to navigate.
+        target.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let (Some(shell), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+                return false;
+            };
+            let files = crate::attach::dropped(&list.files());
+            if files.is_empty() {
+                return false;
+            }
+            bridge::emit(&shell.web, Event::MediaDropped { files });
+            true
+        });
+        self.toasts.add_controller(target);
+    }
+
+    /// Chosen call devices (microphone, speaker); `None` is the system default.
+    pub fn audio_devices(&self) -> (Option<String>, Option<String>) {
+        let c = self.config.borrow();
+        (c.audio_input.clone(), c.audio_output.clone())
+    }
+
+    /// Empty strings return to the default; `None` leaves a choice as it is.
+    pub fn select_audio(&self, input: Option<String>, output: Option<String>) {
+        let mut c = self.config.borrow_mut();
+        if let Some(i) = input {
+            c.audio_input = (!i.is_empty()).then_some(i);
+        }
+        if let Some(o) = output {
+            c.audio_output = (!o.is_empty()).then_some(o);
+        }
+        c.save();
+    }
+
+    /// Keep the session from idling or suspending during a call.
+    pub fn inhibit_sleep(&self, on: bool) {
+        match (on, self.inhibit.get()) {
+            (true, None) => {
+                let cookie = self.app.inhibit(
+                    Some(&self.window),
+                    gtk::ApplicationInhibitFlags::SUSPEND | gtk::ApplicationInhibitFlags::IDLE,
+                    Some("Call in progress"),
+                );
+                self.inhibit.set((cookie != 0).then_some(cookie));
+            }
+            (false, Some(cookie)) => {
+                self.app.uninhibit(cookie);
+                self.inhibit.set(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// A short message over the window (errors from native dialogs, recording).
+    pub fn notice(&self, title: &str) {
+        self.toast(title);
     }
 
     fn toast(&self, title: &str) {

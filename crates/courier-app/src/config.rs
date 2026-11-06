@@ -22,6 +22,9 @@ pub struct Config {
     pub window_width: i32,
     pub window_height: i32,
     pub maximized: bool,
+    /// PipeWire node names for calls; `None` follows the system default.
+    pub audio_input: Option<String>,
+    pub audio_output: Option<String>,
 }
 
 impl Default for Config {
@@ -37,6 +40,8 @@ impl Default for Config {
             window_width: 1100,
             window_height: 720,
             maximized: false,
+            audio_input: None,
+            audio_output: None,
         }
     }
 }
@@ -59,6 +64,11 @@ impl Config {
         match toml::from_str::<Self>(&text) {
             Ok(mut config) => {
                 config.zoom = config.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+                // Device names reach a GStreamer pipeline description; a hand-edited
+                // config gets the same check as the IPC.
+                let valid = |d: &String| !d.is_empty() && courier_ipc::validate_device(d).is_ok();
+                config.audio_input = config.audio_input.take().filter(valid);
+                config.audio_output = config.audio_output.take().filter(valid);
                 config
             }
             Err(e) => {

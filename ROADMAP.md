@@ -97,7 +97,14 @@ ARCHITECTURE.md, TECHNICAL_DECISIONS.md, SECURITY.md.
   An already-linked session gets names only after Unlink and a new link,
   because app state is fetched once. Not yet re-verified live.
 
-## Phase 3: Messaging experience
+## Phase 3: Messaging experience (done 2026-11-06)
+
+Verified live by the owner on 2026-11-06. Reactions, replies, deletes, mark
+as read, typing, chat menus and search worked. After the test, the typing
+state became an animated three-dot bubble at the end of the conversation,
+which honours reduced motion. Names, pins and archives from app state need a
+re-link on sessions that were linked before Phase 3; that path is not yet
+re-verified.
 
 Sidebar, chat view, composer, replies, reactions, edit, delete, forward,
 typing indicators, archive/pin/mute, contacts, FTS5 search, notification
@@ -111,13 +118,66 @@ Added after the Phase 2 exit test:
   LID (history sync `phoneNumberToLidMappings`, `ContactAction.lid_jid`).
 * Group subjects for groups that are missing from history sync.
 
-## Phase 4: Media
+## Phase 4: Media (done 2026-11-06)
+
+Live test by the owner on 2026-11-06: photos, an MP3, a voice note and files
+were sent and received. A 26 MB FLAC sent as an audio message never arrived.
+Phones play only Opus, MP3, AAC/M4A and AMR inline, and drop inline media
+over 16 MB. Fix: `effective_kind` sends anything else as a document, and the
+tray says so beforehand. The fix has unit tests but no live re-test yet.
+
+* Receive: images (thumbnail first, then the full picture), stickers, video
+  (download on request, then inline playback), audio and voice notes, and
+  documents (Open, Save as).
+* Send: the native file chooser or a drop onto the window, a tray with
+  caption, and "send pictures and videos as files". Image dimensions and
+  thumbnails come from gdk-pixbuf off the main thread. Files are limited to
+  100 MB for now.
+* Voice notes: GStreamer `pipewiresrc` to Opus in Ogg, with a level meter, a
+  15-minute cap, cancel, and send as a voice note (`ptt`).
+* Cache: `$XDG_CACHE_HOME/courier/media` (tmpfs for a session that is not
+  saved). Least recently used files go when it passes 1 GiB, down to 80 %.
+  Settings shows the cache size and offers Clear.
+* `courier-media://media/<chat>/<id>/thumb|file` is served through the core,
+  which downloads on demand. Only image, video and audio types are served as
+  themselves; everything else is `application/octet-stream`. The CSP gains
+  `media-src courier-media:`.
 
 Image, video, document, audio and voice note send/receive. Thumbnails. Media
 cache with eviction. `courier-media://` scheme. Downloads to XDG folder through
 the native file chooser.
 
-## Phase 5: Calling
+## Phase 5: Calling (step A verified 2026-11-06; step B next)
+
+Step A live test with the owner's spare number, 2026-11-06. Three problems
+were found and fixed:
+1. Placing a call blocked the core actor. Setup now runs in a task with a
+   30 s timeout.
+2. Stopping GStreamer pipelines on the GTK thread froze the window. Stops now
+   happen on a worker thread.
+3. An idle `pipewiresink` blocked the microphone's `pipewiresrc`. Playout now
+   uses `pulsesink`.
+After the fixes the owner reports that calls work in both directions. The log
+shows about 83 microphone frames per 5 s with none dropped (60 ms frames)
+and steady playout over a call of more than three minutes.
+
+Step A, voice calls:
+* whatsapp-rust `voip` feature (MLOW/PCM with libopus). One-to-one voice
+  calls in and out. Ringing, with an urgent notification carrying Answer and
+  Decline. A 60 s answer timeout, busy-decline of a second call, and
+  "answered elsewhere".
+* Audio: PipeWire capture, then WebRTC echo cancellation, noise suppression
+  and gain control (`webrtcdsp`/`webrtcechoprobe`), then 16 kHz frames of 960
+  samples into the engine. Playout goes through the echo probe. Standard Opus
+  that the peer sends through the escape path is decoded and played.
+* Call screen with mute and hang-up, collapsible to a bar while chatting. A
+  call button in one-to-one chats. Calls history view with call-back.
+  Microphone and speaker choice in Settings. Suspend and idle are inhibited
+  during a call. Ringtones come from the freedesktop sound theme.
+* Video offers ring as voice; the caller sees an audio answer. Group call
+  invitations are recorded as missed.
+
+Step B (next): H.264 video and screen share.
 
 GStreamer/PipeWire audio to PCM (`call_pcm`/`accept_pcm`), incoming call
 notification, call controls, device selection, H.264 video, call history.

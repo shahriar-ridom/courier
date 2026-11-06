@@ -5,13 +5,27 @@
 //! on an `async-channel`, which any executor (the GLib main loop included)
 //! can drain.
 
+// The library's large instrumented futures nest deeply inside ours.
+#![recursion_limit = "512"]
+
+mod actions;
+mod background;
+mod calls;
 pub mod extract;
 pub mod keys;
+mod media;
 pub mod paths;
 mod session;
 pub mod store;
 
-use courier_ipc::{ChatMessage, ChatSummary, MessageStatus, SessionState};
+use courier_ipc::{
+    CallInfo, CallRecord, ChatMessage, ChatPatch, ChatSummary, Contact, MediaCache, MessageStatus,
+    SearchHit, SessionState,
+};
+
+pub use calls::AudioIo;
+
+pub use media::{CACHE_LIMIT, MAX_SEND_BYTES, MediaFile, SendMedia};
 use std::{thread::JoinHandle, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
@@ -29,8 +43,40 @@ pub enum CoreEvent {
         ids: Vec<String>,
         status: MessageStatus,
     },
-    /// Sum of unread counts over all chats, for the tray and launcher badge.
+    /// Sum of unread counts over chats that are neither muted nor archived,
+    /// for the tray and launcher badge.
     Unread(u32),
+    MessagesUpdated(Vec<ChatMessage>),
+    MessagesRemoved {
+        chat: String,
+        ids: Vec<String>,
+    },
+    Typing {
+        chat: String,
+        sender: String,
+        sender_name: Option<String>,
+        composing: bool,
+    },
+    /// New incoming messages in a chat that is neither muted nor archived.
+    Notify(Notification),
+    /// The call changed; `None` once it is over.
+    Call(Option<CallInfo>),
+    /// A call was added to the history.
+    CallsUpdated,
+}
+
+/// What a desktop notification needs. The shell decides whether to show it
+/// and how much of it (message previews can be turned off).
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub chat: String,
+    pub chat_name: String,
+    pub is_group: bool,
+    pub sender_name: Option<String>,
+    /// Text of the newest message, or a media label.
+    pub preview: String,
+    /// New messages in this batch for the chat.
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -69,8 +115,68 @@ pub(crate) enum Cmd {
     SendText {
         chat: String,
         text: String,
+        reply_to: Option<String>,
         reply: Reply<ChatMessage>,
     },
+    React {
+        chat: String,
+        id: String,
+        emoji: String,
+        reply: Reply<()>,
+    },
+    Edit {
+        chat: String,
+        id: String,
+        text: String,
+        reply: Reply<()>,
+    },
+    Delete {
+        chat: String,
+        id: String,
+        for_everyone: bool,
+        reply: Reply<()>,
+    },
+    Forward {
+        chat: String,
+        id: String,
+        to: Vec<String>,
+        reply: Reply<()>,
+    },
+    SetTyping {
+        chat: String,
+        composing: bool,
+    },
+    UpdateChat(ChatPatch, Reply<()>),
+    Search {
+        query: String,
+        limit: u32,
+        reply: Reply<Vec<SearchHit>>,
+    },
+    Contacts(Reply<Vec<Contact>>),
+    MediaThumb {
+        chat: String,
+        id: String,
+        reply: Reply<Option<Vec<u8>>>,
+    },
+    MediaFile {
+        chat: String,
+        id: String,
+        reply: Reply<MediaFile>,
+    },
+    SendMedia(Box<SendMedia>, Reply<ChatMessage>),
+    CacheInfo(Reply<MediaCache>),
+    ClearCache(Reply<()>),
+    CallGet(Reply<Option<CallInfo>>),
+    CallStart {
+        chat: String,
+        io: AudioIo,
+        reply: Reply<CallInfo>,
+    },
+    CallAccept(AudioIo, Reply<()>),
+    CallDecline(Reply<()>),
+    CallHangup(Reply<()>),
+    CallMute(bool),
+    CallsList(u32, Reply<Vec<CallRecord>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -210,9 +316,153 @@ impl Core {
         .await
     }
 
-    pub async fn send_text(&self, chat: String, text: String) -> Result<ChatMessage, CoreError> {
-        self.ask(|reply| Cmd::SendText { chat, text, reply }).await
+    pub async fn send_text(
+        &self,
+        chat: String,
+        text: String,
+        reply_to: Option<String>,
+    ) -> Result<ChatMessage, CoreError> {
+        self.ask(|reply| Cmd::SendText {
+            chat,
+            text,
+            reply_to,
+            reply,
+        })
+        .await
     }
+
+    pub async fn react(&self, chat: String, id: String, emoji: String) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::React {
+            chat,
+            id,
+            emoji,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn edit(&self, chat: String, id: String, text: String) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::Edit {
+            chat,
+            id,
+            text,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn delete(
+        &self,
+        chat: String,
+        id: String,
+        for_everyone: bool,
+    ) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::Delete {
+            chat,
+            id,
+            for_everyone,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn forward(
+        &self,
+        chat: String,
+        id: String,
+        to: Vec<String>,
+    ) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::Forward {
+            chat,
+            id,
+            to,
+            reply,
+        })
+        .await
+    }
+
+    /// Fire and forget: typing state is advisory.
+    pub fn set_typing(&self, chat: String, composing: bool) {
+        let _ = self.tx.send(Cmd::SetTyping { chat, composing });
+    }
+
+    pub async fn update_chat(&self, patch: ChatPatch) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::UpdateChat(patch, reply)).await
+    }
+
+    pub async fn search(&self, query: String, limit: u32) -> Result<Vec<SearchHit>, CoreError> {
+        self.ask(|reply| Cmd::Search {
+            query,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn contacts(&self) -> Result<Vec<Contact>, CoreError> {
+        self.ask(Cmd::Contacts).await
+    }
+
+    /// The preview image an attachment carried, if any.
+    pub async fn media_thumb(
+        &self,
+        chat: String,
+        id: String,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        self.ask(|reply| Cmd::MediaThumb { chat, id, reply }).await
+    }
+
+    /// The decrypted file, downloading it if needed.
+    pub async fn media_file(&self, chat: String, id: String) -> Result<MediaFile, CoreError> {
+        self.ask(|reply| Cmd::MediaFile { chat, id, reply }).await
+    }
+
+    pub async fn send_media(&self, req: SendMedia) -> Result<ChatMessage, CoreError> {
+        self.ask(|reply| Cmd::SendMedia(Box::new(req), reply)).await
+    }
+
+    pub async fn cache_info(&self) -> Result<MediaCache, CoreError> {
+        self.ask(Cmd::CacheInfo).await
+    }
+
+    pub async fn clear_cache(&self) -> Result<(), CoreError> {
+        self.ask(Cmd::ClearCache).await
+    }
+
+    pub async fn call(&self) -> Result<Option<CallInfo>, CoreError> {
+        self.ask(Cmd::CallGet).await
+    }
+
+    pub async fn call_start(&self, chat: String, io: AudioIo) -> Result<CallInfo, CoreError> {
+        self.ask(|reply| Cmd::CallStart { chat, io, reply }).await
+    }
+
+    pub async fn call_accept(&self, io: AudioIo) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::CallAccept(io, reply)).await
+    }
+
+    pub async fn call_decline(&self) -> Result<(), CoreError> {
+        self.ask(Cmd::CallDecline).await
+    }
+
+    pub async fn call_hangup(&self) -> Result<(), CoreError> {
+        self.ask(Cmd::CallHangup).await
+    }
+
+    pub fn call_mute(&self, muted: bool) {
+        let _ = self.tx.send(Cmd::CallMute(muted));
+    }
+
+    pub async fn calls(&self, limit: u32) -> Result<Vec<CallRecord>, CoreError> {
+        self.ask(|reply| Cmd::CallsList(limit, reply)).await
+    }
+}
+
+/// Unix seconds now.
+pub(crate) fn now() -> i64 {
+    whatsapp_rust::wacore::time::now_secs_u64()
+        .try_into()
+        .unwrap_or(i64::MAX)
 }
 
 /// JIDs carry phone numbers: logs get a short, non-reversible tag instead (TD-008).

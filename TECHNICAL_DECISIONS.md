@@ -50,7 +50,9 @@ Each entry: context, decision, consequences, status. New entries go at the end.
 * **Decision.** Phase 5 audio through GStreamer (PipeWire) to PCM. Video
   H.264 encode/decode in Rust (GStreamer or openh264). The UI only renders call
   controls and video frames handed to it.
-* **Status.** Proposed.
+* **Status.** Accepted for audio (step A, 2026-11-06): the shell owns the
+  GStreamer pipelines and gives the core `async_channel` PCM endpoints
+  (`AudioIo`). Echo cancellation uses `webrtcdsp`. Video is still proposed.
 
 ## TD-006 Tray via ksni (StatusNotifierItem), blocking API
 
@@ -115,4 +117,28 @@ Each entry: context, decision, consequences, status. New entries go at the end.
   network never blocks the actor.
 * **Consequences.** A large history-sync chunk delays command replies until it
   is stored. Acceptable for Phase 2; revisit if syncs grow large.
+* **Status.** Accepted.
+
+## TD-012 GStreamer in the shell for audio capture
+
+* **Context.** Voice notes need the microphone. WebKit media capture is off
+  (TD-010), and Phase 5 needs a native audio pipeline anyway (TD-005).
+* **Decision.** `gstreamer` 0.25 (it matches glib-rs 0.22 with gtk4 0.11) in
+  `courier-app`. The pipeline is `pipewiresrc` (falling back to
+  `autoaudiosrc`), then `level`, then `opusenc`, then `oggmux`, written to a
+  file in `$XDG_RUNTIME_DIR/courier`. The finished file goes to the core as an
+  ordinary send.
+* **Consequences.** Runtime needs GStreamer base and good plugins, plus the
+  PipeWire plugin. Playback of received media stays with WebKit's own
+  GStreamer backend.
+* **Status.** Accepted.
+
+## TD-013 Attachments are served by reference, never by path
+
+* **Decision.** The page never sees file paths. Picked or dropped files become
+  random tokens held by the shell. Attachments are addressed as
+  `courier-media://media/<chat>/<id>/...`, validated with the IPC rules. Save
+  and Open go through GTK's portal-aware `FileDialog` and `FileLauncher`. A
+  sender-chosen file name is reduced to its last path component. Unknown
+  types open through the app chooser.
 * **Status.** Accepted.

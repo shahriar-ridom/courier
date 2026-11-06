@@ -3,12 +3,17 @@
 //! GTK/WebKit shell around the GTK-free messaging core (`courier-core`).
 //! See ARCHITECTURE.md.
 
+mod attach;
 mod bridge;
+mod call_audio;
+mod call_ctl;
 mod config;
 mod desktop;
+mod media;
 mod scheme;
 mod shell;
 mod tray;
+mod voice;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -90,7 +95,9 @@ fn start_core(shell: &Rc<shell::Shell>) -> Option<courier_core::CoreThread> {
     let paths = courier_core::Paths {
         data: glib::user_data_dir().join(APP_DIR),
         runtime: glib::user_runtime_dir().join(APP_DIR),
+        cache: glib::user_cache_dir().join(APP_DIR),
     };
+    media::set_avatar_dirs(vec![paths.avatars(false), paths.avatars(true)]);
     let (thread, events) = match courier_core::start(paths) {
         Ok(started) => started,
         Err(e) => {
@@ -99,6 +106,7 @@ fn start_core(shell: &Rc<shell::Shell>) -> Option<courier_core::CoreThread> {
         }
     };
     shell.set_core(thread.handle());
+    media::set_core(thread.handle());
     let weak = Rc::downgrade(shell);
     glib::spawn_future_local(async move {
         while let Ok(event) = events.recv().await {
@@ -189,6 +197,56 @@ fn install_actions(app: &adw::Application, shell: &Rc<shell::Shell>) {
         }),
     );
     add("about", &[], Box::new(show_about));
+
+    // Notification actions carry the chat JID; validate it like any IPC input.
+    let add_chat = |name: &str, f: fn(&shell::Shell, &str)| {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(shell);
+        action.connect_activate(move |_, param| {
+            let (Some(shell), Some(chat)) = (weak.upgrade(), param.and_then(|p| p.str())) else {
+                return;
+            };
+            if courier_ipc::validate_jid(chat).is_ok() {
+                f(&shell, chat);
+            }
+        });
+        app.add_action(&action);
+    };
+    add_chat("open-chat", |s, chat| s.open_chat(chat));
+    add("present", &[], Box::new(|s| s.present()));
+    // Call buttons on the incoming-call notification.
+    let add_call = |name: &str, accept: bool| {
+        let action = gio::SimpleAction::new(name, None);
+        let weak = Rc::downgrade(shell);
+        action.connect_activate(move |_, _| {
+            let Some(shell) = weak.upgrade() else { return };
+            glib::spawn_future_local(async move {
+                let result = if accept {
+                    shell.present();
+                    crate::call_ctl::accept(&shell).await
+                } else {
+                    crate::call_ctl::decline(&shell).await
+                };
+                if let Err(e) = result {
+                    shell.notice(&e.message);
+                }
+            });
+        });
+        app.add_action(&action);
+    };
+    add_call("call-accept", true);
+    add_call("call-decline", false);
+    add_chat("mark-read", |s, chat| {
+        s.withdraw_notification(chat);
+        if let Some(core) = s.core() {
+            let chat = chat.to_owned();
+            glib::spawn_future_local(async move {
+                if let Err(e) = core.mark_read(chat).await {
+                    tracing::warn!(error = %e, "mark as read from notification failed");
+                }
+            });
+        }
+    });
 }
 
 fn show_about(shell: &shell::Shell) {
