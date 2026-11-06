@@ -1,0 +1,493 @@
+/* Phase 2: gate screens, chat list, conversation. Same tokens as shell.css. */
+
+/* ---- Controls ------------------------------------------------------------ */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 36px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius-control);
+  background: var(--c-raised);
+  font-weight: 600;
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.button:hover {
+  background: color-mix(in srgb, var(--c-ink) 5%, var(--c-raised));
+}
+
+.button:disabled {
+  opacity: 0.55;
+}
+
+.button--primary {
+  border-color: transparent;
+  background: var(--c-accent);
+  color: var(--c-accent-ink);
+}
+
+.button--primary:hover {
+  background: color-mix(in srgb, var(--c-ink) 12%, var(--c-accent));
+}
+
+.button--danger {
+  color: var(--c-danger);
+}
+
+.link-button {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--c-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.field {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.field label {
+  font-weight: 600;
+}
+
+.input {
+  height: 38px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius-control);
+  background: var(--c-surface);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--c-focus);
+  outline-offset: 0;
+  border-color: transparent;
+}
+
+/* ---- Gate ------------------------------------------------------------------ */
+
+.gate {
+  display: grid;
+  align-content: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: var(--space-7) var(--space-6);
+}
+
+.gate__copy {
+  display: grid;
+  gap: var(--space-4);
+  width: min(44ch, 100%);
+}
+
+.gate__option {
+  margin-top: var(--space-3);
+  color: var(--c-ink);
+  font-size: var(--text-md);
+}
+
+.gate__form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.gate__form .button {
+  justify-self: start;
+}
+
+.gate__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.gate__error {
+  color: var(--c-danger);
+  font-weight: 600;
+}
+
+/* Indeterminate bar: the one place the gate moves on its own. */
+.progress {
+  position: relative;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--c-accent-soft);
+}
+
+.progress::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 30%;
+  background: var(--c-accent);
+  animation: progress 1.4s var(--ease-out) infinite;
+}
+
+@keyframes progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
+/* The stamp now holds the real code. QR stays black on white in both themes:
+ * phone cameras read inverted codes poorly. */
+.stamp__face--qr {
+  align-content: center;
+  justify-items: center;
+  padding: var(--space-2);
+  background: #fff;
+  border-color: #fff;
+}
+
+.qr {
+  width: 100%;
+  height: 100%;
+  fill: #000;
+}
+
+.stamp__face--code,
+.stamp__face--form {
+  align-content: center;
+}
+
+.pair-code {
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-ink);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* ---- Banner and placeholder ----------------------------------------------------- */
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--c-accent-soft);
+  font-size: var(--text-sm);
+}
+
+.banner--warn {
+  background: color-mix(in srgb, var(--c-postmark) 28%, var(--c-canvas));
+}
+
+.placeholder {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-1);
+  height: 100%;
+  padding: var(--space-6);
+  text-align: center;
+}
+
+.placeholder__title {
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+
+/* ---- Chat list -------------------------------------------------------------------- */
+
+.chatlist {
+  display: grid;
+  gap: 1px;
+  padding-bottom: var(--space-2);
+}
+
+.chatrow {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+}
+
+.chatrow:hover {
+  background: color-mix(in srgb, var(--c-ink) 5%, transparent);
+}
+
+.chatrow--selected,
+.chatrow--selected:hover {
+  background: color-mix(in srgb, var(--c-accent) 14%, transparent);
+}
+
+.chatrow:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Monogram on a squared tile, tinted per chat: a franking mark, not a face. */
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: hsl(var(--avatar-hue, 170) 38% 86%);
+  color: hsl(var(--avatar-hue, 170) 45% 24%);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+:root[data-theme="dark"] .avatar {
+  background: hsl(var(--avatar-hue, 170) 22% 26%);
+  color: hsl(var(--avatar-hue, 170) 50% 84%);
+}
+
+.chatrow__main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chatrow__top,
+.chatrow__bottom {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.chatrow__name,
+.chatrow__preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chatrow__name {
+  font-weight: 600;
+}
+
+.chatrow__when {
+  flex: none;
+  color: var(--c-ink-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.chatrow__preview {
+  color: var(--c-ink-muted);
+  font-size: var(--text-sm);
+}
+
+.chatrow--unread .chatrow__preview {
+  color: var(--c-ink);
+}
+
+.chatrow--unread .chatrow__when {
+  color: color-mix(in srgb, var(--c-postmark) 70%, var(--c-ink));
+  font-weight: 700;
+}
+
+/* ---- Conversation -------------------------------------------------------------------- */
+
+.main:has(> .conv) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.conv {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.conv__header {
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--c-line);
+}
+
+.conv__title {
+  font-size: var(--text-lg);
+}
+
+.conv__subtitle:empty {
+  display: none;
+}
+
+.conv__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-4) var(--space-5);
+}
+
+.conv__list:focus-visible {
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
+.conv__day,
+.conv__start {
+  align-self: center;
+  margin: var(--space-4) 0 var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 650;
+  color: var(--c-ink-muted);
+}
+
+.bubble {
+  display: grid;
+  gap: 2px;
+  max-width: min(68ch, 78%);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3) 6px;
+  border-radius: var(--radius-bubble);
+}
+
+.bubble--grouped {
+  margin-top: 0;
+}
+
+.bubble--in {
+  align-self: flex-start;
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-top-left-radius: 6px;
+}
+
+.bubble--out {
+  align-self: flex-end;
+  background: var(--c-accent-soft);
+  border-top-right-radius: 6px;
+}
+
+.bubble--grouped.bubble--in {
+  border-top-left-radius: 6px;
+  border-bottom-left-radius: 6px;
+}
+
+.bubble--grouped.bubble--out {
+  border-top-right-radius: 6px;
+  border-bottom-right-radius: 6px;
+}
+
+.bubble__sender {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--c-accent);
+}
+
+.bubble__body {
+  display: grid;
+  gap: 2px;
+}
+
+.bubble__kind {
+  font-size: var(--text-sm);
+  font-weight: 650;
+  color: var(--c-ink-muted);
+}
+
+.bubble__text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.bubble__meta {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 2px;
+  color: var(--c-ink-muted);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.tick {
+  width: 16px;
+  height: 16px;
+}
+
+.tick--read {
+  color: var(--c-accent);
+  stroke-width: 2;
+}
+
+/* ---- Composer ------------------------------------------------------------------------ */
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5) var(--space-4);
+  border-top: 1px solid var(--c-line);
+}
+
+.composer__input {
+  flex: 1;
+  min-height: 40px;
+  max-height: 160px;
+  padding: 9px var(--space-3);
+  border: 1px solid var(--c-line);
+  border-radius: 20px;
+  background: var(--c-surface);
+  font: inherit;
+  color: inherit;
+  line-height: var(--leading-body);
+  resize: none;
+}
+
+.composer__input:focus-visible {
+  outline: 2px solid var(--c-focus);
+  outline-offset: 0;
+  border-color: transparent;
+}
+
+.composer__send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--c-accent);
+  color: var(--c-accent-ink);
+}
+
+.composer__send:disabled {
+  opacity: 0.55;
+}
+
+.composer__send:focus-visible {
+  border-radius: 50%;
+}
+
+.gate__copy > .button {
+  justify-self: start;
+}

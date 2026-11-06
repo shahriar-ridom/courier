@@ -1,0 +1,29 @@
+[package]
+name = "courier"
+description = "Native Linux WhatsApp client: GTK4/libadwaita shell hosting a WebKitGTK 6 interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "courier"
+path = "src/main.rs"
+
+[dependencies]
+courier-ipc = { path = "../courier-ipc" }
+courier-core = { path = "../courier-core" }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+webkit = { package = "webkit6", version = "0.6", features = ["v2_48"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+async-channel = "2"
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+[lints]
+workspace = true

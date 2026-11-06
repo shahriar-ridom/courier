@@ -1,0 +1,102 @@
+/* Design tokens.
+ *
+ * Courier borrows from the post office, not from any messaging brand:
+ * cool fog paper, lagoon ink for the accent, and an amber postmark reserved
+ * for unread counts (the one loud element). Type is the system UI font so
+ * the web content matches the GTK chrome around it. */
+
+:root {
+  --font-ui: system-ui, "Cantarell", "Inter", "Noto Sans", sans-serif;
+  --font-size: 14px;
+  --text-xs: 0.8125rem;   /* 11.4px  captions */
+  --text-sm: 0.875rem;    /* 12.25px secondary */
+  --text-md: 1rem;        /* 14px    body */
+  --text-lg: 1.25rem;     /* 17.5px  section titles */
+  --text-xl: 1.75rem;     /* 24.5px  view titles */
+  --leading-tight: 1.2;
+  --leading-body: 1.45;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  --radius-control: 8px;
+  --radius-surface: 12px;
+  --radius-bubble: 16px;
+
+  --sidebar-width: 300px;
+  --motion-fast: 120ms;
+  --motion-base: 200ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Light: fog paper and lagoon ink. */
+  --c-canvas: #f6f8f8;
+  --c-sidebar: #edf1f0;
+  --c-surface: #ffffff;
+  --c-raised: #ffffff;
+  --c-line: #d9e0de;
+  --c-ink: #1a2321;
+  --c-ink-muted: #5b6966;
+  --c-accent: #1b6b5f;
+  --c-accent-ink: #ffffff;
+  --c-accent-soft: #d5ebe6;
+  --c-postmark: #e9a23b;
+  --c-postmark-ink: #2a1c05;
+  --c-danger: #b42318;
+  --c-focus: #1b6b5f;
+  --shadow-raised: 0 1px 2px rgb(16 32 28 / 0.08), 0 4px 16px rgb(16 32 28 / 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --c-canvas: #1b1f1e;
+    --c-sidebar: #161a19;
+    --c-surface: #222827;
+    --c-raised: #2a3130;
+    --c-line: #323a38;
+    --c-ink: #e4ebe9;
+    --c-ink-muted: #96a4a0;
+    --c-accent: #5fbfae;
+    --c-accent-ink: #0d2420;
+    --c-accent-soft: #1f3d38;
+    --c-postmark: #f0b54f;
+    --c-postmark-ink: #2a1c05;
+    --c-danger: #f97066;
+    --c-focus: #7fd3c3;
+    --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
+  }
+}
+
+:root[data-theme="dark"] {
+  --c-canvas: #1b1f1e;
+  --c-sidebar: #161a19;
+  --c-surface: #222827;
+  --c-raised: #2a3130;
+  --c-line: #323a38;
+  --c-ink: #e4ebe9;
+  --c-ink-muted: #96a4a0;
+  --c-accent: #5fbfae;
+  --c-accent-ink: #0d2420;
+  --c-accent-soft: #1f3d38;
+  --c-postmark: #f0b54f;
+  --c-postmark-ink: #2a1c05;
+  --c-danger: #f97066;
+  --c-focus: #7fd3c3;
+  --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
+}
+
+:root[data-high-contrast] {
+  --c-line: currentColor;
+  --c-ink-muted: var(--c-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+  }
+}

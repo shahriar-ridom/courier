@@ -1,0 +1,32 @@
+[package]
+name = "courier-core"
+description = "Courier messaging core: WhatsApp session, pairing, encrypted stores. No GTK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+courier-ipc = { path = "../courier-ipc" }
+# TD-001: simd needs nightly. Never add danger-* or tracing-pii.
+whatsapp-rust = { version = "0.7", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "tracing"] }
+whatsapp-rust-sqlite-storage = { version = "0.7", default-features = false }
+diesel = { version = "2", default-features = false, features = ["sqlite"] }
+# SQLCipher for both session.db (diesel) and chats.db (sqlx); one shared libsqlite3-sys.
+libsqlite3-sys = { version = "0.37", features = ["bundled-sqlcipher"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "fs"] }
+async-channel = "2"
+oo7 = { version = "0.5", default-features = false, features = ["tokio", "native_crypto"] }
+argon2 = "0.5"
+rand = "0.9"
+zeroize = "1"
+qrcode = { version = "0.14", default-features = false }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

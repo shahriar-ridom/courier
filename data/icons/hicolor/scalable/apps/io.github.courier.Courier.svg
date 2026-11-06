@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Courier: a lagoon tile with a speech bubble cut like a postage stamp,
+       and an amber postmark. Original artwork; no third-party marks. -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#1b6b5f"/>
+  <path d="M34 36h60a10 10 0 0 1 10 10v30a10 10 0 0 1-10 10H60l-16 14V86h-10a10 10 0 0 1-10-10V46a10 10 0 0 1 10-10z" fill="#f6f8f8"/>
+  <g fill="#1b6b5f">
+    <rect x="38" y="50" width="40" height="6" rx="3"/>
+    <rect x="38" y="64" width="28" height="6" rx="3"/>
+  </g>
+  <circle cx="92" cy="40" r="15" fill="#e9a23b" stroke="#1b6b5f" stroke-width="4"/>
+  <path d="M84 40h16M84 35h16M84 45h16" stroke="#2a1c05" stroke-width="2" stroke-linecap="round" opacity=".55"/>
+</svg>

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Courier
+GenericName=Messenger
+Comment=Chat on WhatsApp from your Linux desktop
+Exec=courier
+Icon=io.github.courier.Courier
+Terminal=false
+Categories=Network;InstantMessaging;Chat;GTK;
+Keywords=whatsapp;chat;message;messenger;
+StartupNotify=true
+SingleMainWindow=true
+DBusActivatable=false

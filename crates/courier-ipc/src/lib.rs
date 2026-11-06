@@ -1,0 +1,892 @@
+//! Typed contract between the Rust shell and the web UI.
+//!
+//! The UI may only send [`Request`] values; the closed enum is the whole attack
+//! surface. Every request passes [`Request::validate`] before a handler runs.
+//! Rust is the source of truth: `frontend/src/ipc/generated.ts` is produced
+//! from these types by the `typescript_bindings_are_current` test.
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+use ts_rs::TS;
+
+/// Bumped on any breaking change to the envelope or a payload.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Hard cap on one inbound message, checked before JSON parsing.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+pub const MAX_URL_LEN: usize = 2048;
+pub const ZOOM_MIN: f64 = 0.5;
+pub const ZOOM_MAX: f64 = 3.0;
+/// Passphrase bounds, in characters.
+pub const PASSPHRASE_MIN: usize = 8;
+pub const PASSPHRASE_MAX: usize = 256;
+/// Upper bound for one outgoing text, in bytes. Well under the envelope cap.
+pub const MAX_TEXT_BYTES: usize = 32 * 1024;
+pub const MAX_JID_LEN: usize = 128;
+pub const MAX_PAGE: u32 = 200;
+
+// ---------------------------------------------------------------------------
+// Envelopes
+// ---------------------------------------------------------------------------
+
+/// What the UI posts: `{"v":1,"id":7,"method":"settings.get"}`.
+/// Type-only mirror used for TypeScript generation; decoding goes through
+/// [`RawEnvelope`] because serde ignores `deny_unknown_fields` with `flatten`.
+#[cfg(test)]
+#[derive(Debug, Serialize, TS)]
+pub struct RequestEnvelope {
+    pub v: u32,
+    pub id: u32,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvelope {
+    v: u32,
+    id: u32,
+    method: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+/// What Rust replies with. Exactly one of `ok` / `error` is present.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct ResponseEnvelope {
+    pub v: u32,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ok: Option<Response>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub error: Option<IpcError>,
+}
+
+impl ResponseEnvelope {
+    pub fn ok(id: u32, response: Response) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: Some(response),
+            error: None,
+        }
+    }
+
+    pub fn err(id: u32, error: IpcError) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Pushed from Rust to the UI at any time.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct EventEnvelope {
+    pub v: u32,
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+impl From<Event> for EventEnvelope {
+    fn from(event: Event) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            event,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and responses
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(Serialize, TS))]
+#[serde(tag = "method", content = "params", deny_unknown_fields)]
+pub enum Request {
+    /// Versions of the running stack, for the About and diagnostics views.
+    #[serde(rename = "app.info")]
+    AppInfo,
+    #[serde(rename = "settings.get")]
+    SettingsGet,
+    /// Apply a partial update; omitted fields stay as they are.
+    #[serde(rename = "settings.update")]
+    SettingsUpdate(SettingsPatch),
+    /// Open an http(s) or mailto link in the user's default handler.
+    #[serde(rename = "link.open")]
+    LinkOpen { url: String },
+    /// Current session state; the UI calls this on boot and after a reload.
+    #[serde(rename = "session.get")]
+    SessionGet,
+    /// No Secret Service: protect the stores with a new passphrase.
+    #[serde(rename = "session.create_passphrase")]
+    SessionCreatePassphrase { passphrase: String },
+    /// Unlock stores created with a passphrase.
+    #[serde(rename = "session.unlock")]
+    SessionUnlock { passphrase: String },
+    /// No Secret Service: keep this session in memory only.
+    #[serde(rename = "session.use_ephemeral")]
+    SessionUseEphemeral,
+    /// Ask for an 8-character code to type on the phone instead of scanning.
+    #[serde(rename = "session.pair_with_phone")]
+    SessionPairWithPhone { phone: String },
+    /// Reconnect after QR codes ran out or the connection was replaced.
+    #[serde(rename = "session.retry")]
+    SessionRetry,
+    /// Unlink this computer and delete its local data.
+    #[serde(rename = "session.logout")]
+    SessionLogout,
+    /// Delete local data that can no longer be decrypted, then pair again.
+    #[serde(rename = "session.reset")]
+    SessionReset,
+    #[serde(rename = "chats.list")]
+    ChatsList,
+    /// Send read receipts for the chat's unread messages and clear its count.
+    #[serde(rename = "chats.mark_read")]
+    ChatsMarkRead { chat: String },
+    /// Newest first, strictly older than `before` (unix seconds) when given.
+    #[serde(rename = "messages.list")]
+    MessagesList {
+        chat: String,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+        limit: u32,
+    },
+    #[serde(rename = "messages.send_text")]
+    MessagesSendText { chat: String, text: String },
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(tag = "kind", content = "data")]
+pub enum Response {
+    #[serde(rename = "app.info")]
+    AppInfo(AppInfo),
+    #[serde(rename = "settings")]
+    Settings(Settings),
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "session")]
+    Session(SessionState),
+    #[serde(rename = "chats")]
+    Chats(Vec<ChatSummary>),
+    #[serde(rename = "messages")]
+    Messages(Vec<ChatMessage>),
+    #[serde(rename = "message")]
+    Message(ChatMessage),
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+/// Where the database key lives.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    /// Random key held in the Secret Service.
+    Keyring,
+    /// Key derived from the user's passphrase (Argon2id).
+    Passphrase,
+    /// Random key held in memory; data is deleted when Courier quits.
+    Ephemeral,
+}
+
+/// A QR code as a square grid: `modules` holds `size * size` characters,
+/// row by row, `1` for dark. The payload itself never reaches the page.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct QrCode {
+    pub size: u32,
+    pub modules: String,
+    /// Seconds until the phone stops accepting this code.
+    pub expires_in: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionState {
+    /// Resolving storage and opening the databases.
+    Starting,
+    /// No Secret Service was found. The user picks a passphrase or a session
+    /// that is not saved.
+    NeedsStorage,
+    /// Stores are protected by a passphrase.
+    Locked {
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Saved data exists but its key is gone (keyring reset, or keyring absent).
+    KeyUnavailable {
+        keyring_reachable: bool,
+    },
+    /// Waiting for the phone. `qr` is absent when codes ran out.
+    Pairing {
+        storage: Storage,
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        qr: Option<QrCode>,
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phone_code: Option<String>,
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Connecting {
+        storage: Storage,
+        syncing: bool,
+    },
+    Online {
+        storage: Storage,
+        syncing: bool,
+    },
+    /// Lost the connection. `retrying` means the client reconnects on its own.
+    Offline {
+        storage: Storage,
+        retrying: bool,
+        reason: String,
+    },
+    /// WhatsApp temporarily blocked this account.
+    Banned {
+        reason: String,
+        #[cfg_attr(test, ts(optional))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_in: Option<u32>,
+    },
+    /// WhatsApp rejects this client version; an update is needed.
+    Outdated,
+    Failed {
+        message: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Chats and messages
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct ChatSummary {
+    /// The chat JID, e.g. `15551234567@s.whatsapp.net` or `...@g.us`.
+    pub id: String,
+    pub name: String,
+    pub is_group: bool,
+    /// Unix seconds of the newest message, 0 if none is stored.
+    pub last_ts: i64,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_preview: Option<String>,
+    pub last_from_me: bool,
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Text,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Sticker,
+    Location,
+    Contact,
+    Poll,
+}
+
+/// Delivery state of a message this account sent. `none` for received ones.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    None,
+    Sent,
+    Delivered,
+    Read,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct ChatMessage {
+    pub chat: String,
+    pub id: String,
+    pub sender: String,
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    /// Unix seconds.
+    pub ts: i64,
+    pub kind: MessageKind,
+    /// Body for text; caption or file name for media.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub status: MessageStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct AppInfo {
+    pub version: String,
+    pub gtk: String,
+    pub adwaita: String,
+    pub webkit: String,
+    pub protocol: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorScheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// The user-facing subset of the shell's configuration.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct Settings {
+    pub run_in_background: bool,
+    pub start_at_login: bool,
+    pub message_previews: bool,
+    pub color_scheme: ColorScheme,
+    pub zoom: f64,
+    pub spell_check: bool,
+    /// False when no tray host was found; `run_in_background` then has no effect.
+    pub tray_available: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(Serialize, TS))]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_in_background: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_at_login: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_previews: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_scheme: Option<ColorScheme>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spell_check: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(tag = "event", content = "data")]
+pub enum Event {
+    /// Effective appearance after applying the user's color scheme to the system's.
+    #[serde(rename = "theme.changed")]
+    ThemeChanged { dark: bool, high_contrast: bool },
+    #[serde(rename = "settings.changed")]
+    SettingsChanged(Settings),
+    #[serde(rename = "window.focus")]
+    WindowFocus { focused: bool },
+    #[serde(rename = "session.changed")]
+    SessionChanged(SessionState),
+    /// Changed or new chats; merge by `id`.
+    #[serde(rename = "chats.updated")]
+    ChatsUpdated { chats: Vec<ChatSummary> },
+    /// A bulk import (history sync, logout) replaced many rows; refetch.
+    #[serde(rename = "chats.reset")]
+    ChatsReset,
+    #[serde(rename = "messages.added")]
+    MessagesAdded { messages: Vec<ChatMessage> },
+    #[serde(rename = "messages.status")]
+    MessagesStatus {
+        chat: String,
+        ids: Vec<String>,
+        status: MessageStatus,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Errors and validation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Not JSON, wrong shape, unknown method or unknown field.
+    Malformed,
+    /// Envelope `v` differs from [`PROTOCOL_VERSION`].
+    VersionMismatch,
+    /// Well-formed but a value is out of range or not allowed.
+    InvalidArgument,
+    TooLarge,
+    /// The request arrived from a page that is not the app's own.
+    Forbidden,
+    /// The session is not in a state that allows this request.
+    NotReady,
+    /// WhatsApp or the network refused the operation.
+    Failed,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(TS))]
+pub struct IpcError {
+    pub code: ErrorCode,
+    /// Safe to show; never contains internal paths or user data.
+    pub message: String,
+}
+
+impl IpcError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Decode and validate one inbound message.
+/// On failure, returns the request id when it could be recovered so the UI's
+/// pending promise is still settled.
+pub fn decode_request(raw: &str) -> Result<(u32, Request), (Option<u32>, IpcError)> {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Err((
+            None,
+            IpcError::new(ErrorCode::TooLarge, "message exceeds 64 KiB"),
+        ));
+    }
+    let raw_env: RawEnvelope = serde_json::from_str(raw).map_err(|_| {
+        let id = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("id")?.as_u64())
+            .and_then(|id| u32::try_from(id).ok());
+        (id, malformed())
+    })?;
+    let id = raw_env.id;
+    if raw_env.v != PROTOCOL_VERSION {
+        return Err((
+            Some(id),
+            IpcError::new(
+                ErrorCode::VersionMismatch,
+                format!("expected protocol v{PROTOCOL_VERSION}"),
+            ),
+        ));
+    }
+    let mut tagged = serde_json::Map::new();
+    tagged.insert("method".into(), raw_env.method.into());
+    if let Some(params) = raw_env.params {
+        tagged.insert("params".into(), params);
+    }
+    let request: Request =
+        serde_json::from_value(tagged.into()).map_err(|_| (Some(id), malformed()))?;
+    request.validate().map_err(|e| (Some(id), e))?;
+    Ok((id, request))
+}
+
+fn malformed() -> IpcError {
+    IpcError::new(
+        ErrorCode::Malformed,
+        "request does not match the IPC schema",
+    )
+}
+
+impl Request {
+    /// Wire name, for logs.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Request::AppInfo => "app.info",
+            Request::SettingsGet => "settings.get",
+            Request::SettingsUpdate(_) => "settings.update",
+            Request::LinkOpen { .. } => "link.open",
+            Request::SessionGet => "session.get",
+            Request::SessionCreatePassphrase { .. } => "session.create_passphrase",
+            Request::SessionUnlock { .. } => "session.unlock",
+            Request::SessionUseEphemeral => "session.use_ephemeral",
+            Request::SessionPairWithPhone { .. } => "session.pair_with_phone",
+            Request::SessionRetry => "session.retry",
+            Request::SessionLogout => "session.logout",
+            Request::SessionReset => "session.reset",
+            Request::ChatsList => "chats.list",
+            Request::ChatsMarkRead { .. } => "chats.mark_read",
+            Request::MessagesList { .. } => "messages.list",
+            Request::MessagesSendText { .. } => "messages.send_text",
+        }
+    }
+
+    /// Served by the messaging core rather than the shell.
+    pub fn is_core(&self) -> bool {
+        !matches!(
+            self,
+            Request::AppInfo
+                | Request::SettingsGet
+                | Request::SettingsUpdate(_)
+                | Request::LinkOpen { .. }
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), IpcError> {
+        match self {
+            Request::AppInfo | Request::SettingsGet => Ok(()),
+            Request::SettingsUpdate(patch) => {
+                if let Some(zoom) = patch.zoom
+                    && !(zoom.is_finite() && (ZOOM_MIN..=ZOOM_MAX).contains(&zoom))
+                {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("zoom must be between {ZOOM_MIN} and {ZOOM_MAX}"),
+                    ));
+                }
+                Ok(())
+            }
+            Request::LinkOpen { url } => validate_external_url(url),
+            Request::SessionGet
+            | Request::SessionUseEphemeral
+            | Request::SessionRetry
+            | Request::SessionLogout
+            | Request::SessionReset
+            | Request::ChatsList => Ok(()),
+            Request::SessionCreatePassphrase { passphrase } => {
+                let n = passphrase.chars().count();
+                if n < PASSPHRASE_MIN {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("use at least {PASSPHRASE_MIN} characters"),
+                    ));
+                }
+                if n > PASSPHRASE_MAX {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("use at most {PASSPHRASE_MAX} characters"),
+                    ));
+                }
+                Ok(())
+            }
+            Request::SessionUnlock { passphrase } => {
+                if passphrase.is_empty() || passphrase.chars().count() > PASSPHRASE_MAX {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "enter your passphrase",
+                    ));
+                }
+                Ok(())
+            }
+            Request::SessionPairWithPhone { phone } => validate_phone(phone),
+            Request::ChatsMarkRead { chat } => validate_jid(chat),
+            Request::MessagesList { chat, limit, .. } => {
+                validate_jid(chat)?;
+                if !(1..=MAX_PAGE).contains(limit) {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("limit must be between 1 and {MAX_PAGE}"),
+                    ));
+                }
+                Ok(())
+            }
+            Request::MessagesSendText { chat, text } => {
+                validate_jid(chat)?;
+                if text.trim().is_empty() {
+                    return Err(IpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "message is empty",
+                    ));
+                }
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(IpcError::new(ErrorCode::TooLarge, "message is too long"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// International number, digits only after an optional `+`: 7 to 15 digits (E.164).
+pub fn validate_phone(phone: &str) -> Result<(), IpcError> {
+    let digits = phone.strip_prefix('+').unwrap_or(phone);
+    if (7..=15).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(IpcError::new(
+            ErrorCode::InvalidArgument,
+            "enter the number with its country code, digits only",
+        ))
+    }
+}
+
+/// `user@server` with a known server and a conservative character set.
+pub fn validate_jid(jid: &str) -> Result<(), IpcError> {
+    let invalid = || Err(IpcError::new(ErrorCode::InvalidArgument, "unknown chat"));
+    if jid.len() > MAX_JID_LEN {
+        return invalid();
+    }
+    let Some((user, server)) = jid.split_once('@') else {
+        return invalid();
+    };
+    let user_ok = !user.is_empty()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'_' | b'-'));
+    let server_ok = matches!(server, "s.whatsapp.net" | "g.us" | "lid" | "c.us");
+    if user_ok && server_ok {
+        Ok(())
+    } else {
+        invalid()
+    }
+}
+
+/// Only web and mail links may leave the app. No `file:`, custom schemes,
+/// credentials in the authority, or control characters.
+pub fn validate_external_url(url: &str) -> Result<(), IpcError> {
+    let invalid = |m: &str| Err(IpcError::new(ErrorCode::InvalidArgument, m));
+    if url.len() > MAX_URL_LEN {
+        return invalid("link is too long");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return invalid("link contains whitespace or control characters");
+    }
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return if rest.is_empty() {
+            invalid("empty mail link")
+        } else {
+            Ok(())
+        };
+    }
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return invalid("only http, https and mailto links can be opened");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return invalid("link has no host");
+    }
+    if authority.contains('@') {
+        return invalid("links with embedded credentials are blocked");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(raw: &str) -> Result<(u32, Request), (Option<u32>, IpcError)> {
+        decode_request(raw)
+    }
+
+    #[test]
+    fn decodes_unit_and_param_requests() {
+        assert_eq!(
+            decode(r#"{"v":2,"id":1,"method":"app.info"}"#).unwrap(),
+            (1, Request::AppInfo)
+        );
+        let (_, req) =
+            decode(r#"{"v":2,"id":2,"method":"settings.update","params":{"zoom":1.25}}"#).unwrap();
+        assert_eq!(
+            req,
+            Request::SettingsUpdate(SettingsPatch {
+                zoom: Some(1.25),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_method_and_fields() {
+        let (id, err) =
+            decode(r#"{"v":2,"id":3,"method":"fs.read","params":{"path":"/etc/passwd"}}"#)
+                .unwrap_err();
+        assert_eq!((id, err.code), (Some(3), ErrorCode::Malformed));
+        let (_, err) =
+            decode(r#"{"v":2,"id":4,"method":"settings.update","params":{"evil":true}}"#)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+        let (_, err) = decode(r#"{"v":2,"id":5,"method":"app.info","extra":1}"#).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+    }
+
+    #[test]
+    fn rejects_version_size_and_ranges() {
+        let (_, err) = decode(r#"{"v":1,"id":6,"method":"app.info"}"#).unwrap_err();
+        assert_eq!(err.code, ErrorCode::VersionMismatch);
+        let huge = format!(
+            r#"{{"v":2,"id":7,"method":"link.open","params":{{"url":"{}"}}}}"#,
+            "a".repeat(MAX_MESSAGE_BYTES)
+        );
+        assert_eq!(decode(&huge).unwrap_err().1.code, ErrorCode::TooLarge);
+        let (_, err) = decode(r#"{"v":2,"id":8,"method":"settings.update","params":{"zoom":40}}"#)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(
+            decode("not json").unwrap_err(),
+            (
+                None,
+                IpcError::new(
+                    ErrorCode::Malformed,
+                    "request does not match the IPC schema"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn external_url_policy() {
+        for ok in [
+            "https://example.org/a?b#c",
+            "http://example.org",
+            "mailto:a@b.c",
+            "HTTPS://EXAMPLE.ORG",
+        ] {
+            assert!(validate_external_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "courier-app://app/",
+            "https://user:pw@example.org",
+            "https://",
+            "https://exa mple.org",
+            "https://example.org/\n",
+            "mailto:",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn session_and_chat_validation() {
+        let ok = [
+            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"+15551234567"}}"#,
+            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":50}}"#,
+            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1203-1@g.us","before":17,"limit":1}}"#,
+            r#"{"v":2,"id":1,"method":"messages.send_text","params":{"chat":"99:1@lid","text":"hi"}}"#,
+            r#"{"v":2,"id":1,"method":"session.create_passphrase","params":{"passphrase":"correct horse"}}"#,
+        ];
+        for raw in ok {
+            assert!(decode(raw).is_ok(), "{raw}");
+        }
+        let bad = [
+            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"555-1234"}}"#,
+            r#"{"v":2,"id":1,"method":"session.pair_with_phone","params":{"phone":"123"}}"#,
+            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@s.whatsapp.net","limit":0}}"#,
+            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"1555@evil.com","limit":5}}"#,
+            r#"{"v":2,"id":1,"method":"messages.list","params":{"chat":"a b@g.us","limit":5}}"#,
+            r#"{"v":2,"id":1,"method":"messages.send_text","params":{"chat":"1@g.us","text":"   "}}"#,
+            r#"{"v":2,"id":1,"method":"session.create_passphrase","params":{"passphrase":"short"}}"#,
+            r#"{"v":2,"id":1,"method":"session.unlock","params":{"passphrase":""}}"#,
+        ];
+        for raw in bad {
+            assert_eq!(
+                decode(raw).unwrap_err().1.code,
+                ErrorCode::InvalidArgument,
+                "{raw}"
+            );
+        }
+        let long = format!(
+            r#"{{"v":2,"id":1,"method":"messages.send_text","params":{{"chat":"1@g.us","text":"{}"}}}}"#,
+            "a".repeat(MAX_TEXT_BYTES + 1)
+        );
+        assert_eq!(decode(&long).unwrap_err().1.code, ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn event_wire_shape() {
+        let json =
+            serde_json::to_string(&EventEnvelope::from(Event::WindowFocus { focused: true }))
+                .unwrap();
+        assert_eq!(
+            json,
+            r#"{"v":2,"event":"window.focus","data":{"focused":true}}"#
+        );
+        let json = serde_json::to_string(&ResponseEnvelope::ok(9, Response::Done)).unwrap();
+        assert_eq!(json, r#"{"v":2,"id":9,"ok":{"kind":"done"}}"#);
+    }
+
+    /// Regenerate with `COURIER_BLESS=1 cargo test -p courier-ipc`.
+    #[test]
+    fn typescript_bindings_are_current() {
+        let cfg = ts_rs::Config::new().with_large_int("number");
+        let decls = [
+            ColorScheme::decl(&cfg),
+            Settings::decl(&cfg),
+            SettingsPatch::decl(&cfg),
+            AppInfo::decl(&cfg),
+            Request::decl(&cfg),
+            RequestEnvelope::decl(&cfg),
+            Response::decl(&cfg),
+            ResponseEnvelope::decl(&cfg),
+            Event::decl(&cfg),
+            EventEnvelope::decl(&cfg),
+            ErrorCode::decl(&cfg),
+            IpcError::decl(&cfg),
+            Storage::decl(&cfg),
+            QrCode::decl(&cfg),
+            SessionState::decl(&cfg),
+            ChatSummary::decl(&cfg),
+            MessageKind::decl(&cfg),
+            MessageStatus::decl(&cfg),
+            ChatMessage::decl(&cfg),
+        ];
+        let mut out = String::from(
+            "// Generated from crates/courier-ipc by `COURIER_BLESS=1 cargo test -p courier-ipc`.\n// Do not edit by hand.\n\n",
+        );
+        out.push_str(&format!(
+            "export const PROTOCOL_VERSION = {PROTOCOL_VERSION};\n\n"
+        ));
+        for decl in decls {
+            out.push_str("export ");
+            out.push_str(decl.trim());
+            out.push_str("\n\n");
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../frontend/src/ipc/generated.ts");
+        if std::env::var_os("COURIER_BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &out).unwrap();
+        }
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            current, out,
+            "generated.ts is stale; rerun with COURIER_BLESS=1"
+        );
+    }
+}

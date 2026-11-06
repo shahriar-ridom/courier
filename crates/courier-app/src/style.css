@@ -1,0 +1,24 @@
+/* GTK chrome tuned to the web UI's tokens (frontend/src/styles/tokens.css),
+ * so the header bar and the page read as one surface. */
+
+window.courier {
+  --accent-bg-color: #1b6b5f;
+  --accent-color: #1b6b5f;
+  --window-bg-color: #f6f8f8;
+  --headerbar-bg-color: #f6f8f8;
+  --headerbar-shade-color: #d9e0de;
+}
+
+/* Set from Shell::sync_theme. Not a prefers-color-scheme media query: that
+ * tracks the system preference and ignores a scheme forced in Settings. */
+window.courier.dark {
+  --accent-bg-color: #3f9e8f;
+  --accent-color: #5fbfae;
+  --window-bg-color: #1b1f1e;
+  --headerbar-bg-color: #1b1f1e;
+  --headerbar-shade-color: #323a38;
+}
+
+headerbar.courier-header {
+  min-height: 40px;
+}
