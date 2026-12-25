@@ -27,7 +27,8 @@ case $kind in
     apt-get update -q
     apt-get install -qy --no-install-recommends libgl1 libegl1 libgles2 libgbm1 \
       libfontconfig1 libx11-6 libx11-xcb1 libxcb1 libasound2t64
-    cp "$dist/Courier-$version-x86_64.AppImage" /usr/bin/courier
+    # A download isn't executable, and neither is a stored workflow artifact.
+    install -m 755 "$dist/Courier-$version-x86_64.AppImage" /usr/bin/courier
     # Containers have no FUSE.
     export APPIMAGE_EXTRACT_AND_RUN=1
     ;;

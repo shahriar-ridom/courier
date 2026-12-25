@@ -66,9 +66,9 @@ jobs:
           - { image: "ubuntu:24.04", kind: appimage }
     name: test (${{ matrix.kind }}, ${{ matrix.image }})
     steps:
+      # Not the tag: a build started by hand uses the test script of its branch,
+      # so a mistake in the script can be fixed without moving a published tag.
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v8
         with:
           name: packages
