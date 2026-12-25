@@ -1,6 +1,8 @@
-import type { AppInfo, AudioDevice, AudioDevices, ColorScheme, MediaCache, SessionState, Settings, SettingsPatch } from "../ipc/generated";
+import type { AppInfo, AudioDevice, AudioDevices, ColorScheme, MediaCache, SessionState, Settings, SettingsPatch, UpdateInfo } from "../ipc/generated";
 import { formatSize } from "./media";
 import { h, icon, icons } from "./dom";
+import { appIcon } from "./logo";
+import { updateRow, type UpdateActions } from "./update";
 
 export interface SettingsProps {
   settings: Settings;
@@ -9,6 +11,9 @@ export interface SettingsProps {
   onChange(patch: SettingsPatch): void;
   onBack(): void;
   onUnlink(): void;
+  onAbout(): void;
+  update: UpdateInfo | null;
+  updateActions: UpdateActions;
   cache: MediaCache | null;
   onClearCache(): void;
   devices: AudioDevices | null;
@@ -18,13 +23,13 @@ export interface SettingsProps {
 function deviceSelect(label: string, id: string, list: AudioDevice[], current: string | undefined, onPick: (v: string) => void): HTMLElement {
   const select = h(
     "select",
-    { class: "input select", attrs: { id, "data-focus-key": id } },
+    { class: "input", attrs: { id, "data-focus-key": id } },
     h("option", { text: "System default", attrs: { value: "" } }),
     ...list.map((d) => h("option", { text: d.name, attrs: { value: d.id } })),
   );
   select.value = current ?? "";
   select.addEventListener("change", () => onPick(select.value));
-  return h("div", { class: "row" }, h("div", { class: "row__text" }, h("label", { attrs: { for: id }, text: label })), select);
+  return h("div", { class: "row" }, h("div", { class: "row__text" }, h("label", { attrs: { for: id }, text: label })), h("span", { class: "select" }, select, icon(icons.down)));
 }
 
 const STORAGE_TEXT = {
@@ -60,7 +65,7 @@ function accountGroup(session: SessionState | null, onUnlink: () => void): HTMLE
       ),
       h("button", {
         class: "button button--danger",
-        text: "Unlink",
+        text: "Unlink…",
         attrs: { type: "button", "data-focus-key": "unlink" },
         on: { click: onUnlink },
       }),
@@ -105,7 +110,6 @@ function schemePicker(current: ColorScheme, onChange: (v: ColorScheme) => void) 
       { class: "segmented", attrs: { role: "radiogroup", "aria-labelledby": "scheme-label" } },
       ...options.map(([value, label], i) =>
         h("button", {
-          class: "segmented__item",
           text: label,
           attrs: {
             type: "button",
@@ -143,19 +147,18 @@ function zoomStepper(zoom: number, onChange: (v: number) => void) {
       "div",
       { class: "row__text" },
       h("span", { text: "Text size" }),
-      h("p", { class: "muted", text: "Ctrl + and Ctrl − also change it." }),
     ),
     h(
       "div",
       { class: "stepper" },
-      h("button", { text: "−", attrs: { type: "button", "aria-label": "Smaller text", "data-focus-key": "zoom-out" }, on: { click: () => step(-0.1) } }),
+      h("button", { text: "−", attrs: { type: "button", "aria-label": "Smaller text", title: "Smaller text (Ctrl −)", "data-focus-key": "zoom-out", ...(zoom <= 0.5 ? { disabled: "" } : {}) }, on: { click: () => step(-0.1) } }),
       h("output", { text: `${pct}%`, attrs: { "aria-live": "polite" } }),
-      h("button", { text: "+", attrs: { type: "button", "aria-label": "Larger text", "data-focus-key": "zoom-in" }, on: { click: () => step(0.1) } }),
+      h("button", { text: "+", attrs: { type: "button", "aria-label": "Larger text", title: "Larger text (Ctrl +)", "data-focus-key": "zoom-in", ...(zoom >= 3 ? { disabled: "" } : {}) }, on: { click: () => step(0.1) } }),
     ),
   );
 }
 
-export function settingsView({ settings: s, info, session, onChange, onBack, onUnlink, cache, onClearCache, devices, onSelectAudio }: SettingsProps): HTMLElement {
+export function settingsView({ settings: s, info, session, onChange, onBack, onUnlink, onAbout, update, updateActions, cache, onClearCache, devices, onSelectAudio }: SettingsProps): HTMLElement {
   const backgroundDetail = s.tray_available
     ? "Closing the window keeps Courier in the tray so messages keep arriving."
     : "No tray was found on this desktop, so closing the window quits Courier.";
@@ -165,10 +168,10 @@ export function settingsView({ settings: s, info, session, onChange, onBack, onU
     { class: "settings", attrs: { "aria-labelledby": "settings-title" } },
     h(
       "header",
-      { class: "settings__header" },
+      { class: "view__header" },
       h(
         "button",
-        { class: "ghost-button", attrs: { type: "button", "aria-label": "Back to chats", "data-focus-key": "settings-back" }, on: { click: onBack } },
+        { class: "ghost-button ghost-button--icon", attrs: { type: "button", "aria-label": "Back to chats", title: "Back to chats", "data-focus-key": "settings-back" }, on: { click: onBack } },
         icon(icons.back),
       ),
       h("h1", { attrs: { id: "settings-title" }, text: "Settings" }),
@@ -199,7 +202,7 @@ export function settingsView({ settings: s, info, session, onChange, onBack, onU
         h("h2", { text: "Notifications" }),
         toggle(
           "Show message text",
-          "Off: notifications only say that a message arrived, without the sender or text.",
+          "When off, a notification only says that a message or reaction arrived, not who sent it.",
           s.message_previews,
           (v) => onChange({ message_previews: v }),
         ),
@@ -226,7 +229,7 @@ export function settingsView({ settings: s, info, session, onChange, onBack, onU
               h("span", { text: "Downloaded media" }),
               h("p", {
                 class: "muted",
-                text: `${formatSize(cache.bytes) || "0 B"} of ${formatSize(cache.limit)}. The oldest files are removed when it fills up; they download again when you open them.`,
+                text: `${formatSize(cache.bytes) || "0 B"} of ${formatSize(cache.limit)}. The oldest files go first when it fills up, and download again when you open them.`,
               }),
             ),
             h("button", {
@@ -244,26 +247,33 @@ export function settingsView({ settings: s, info, session, onChange, onBack, onU
         toggle("Check spelling", "Uses the languages of your system locale.", s.spell_check,
           (v) => onChange({ spell_check: v })),
       ),
-      info &&
+      update &&
+        update.phase !== "off" &&
         h(
           "section",
-          { class: "group group--quiet" },
-          h("h2", { text: "About" }),
-          h(
-            "dl",
-            { class: "facts" },
-            ...(
-              [
-                ["Courier", info.version],
-                ["GTK", info.gtk],
-                ["Libadwaita", info.adwaita],
-                ["WebKitGTK", info.webkit],
-                ["IPC protocol", `v${info.protocol}`],
-              ] as const
-            ).flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: v })]),
-          ),
-          h("p", { class: "muted", text: "Unofficial client. Not affiliated with WhatsApp or Meta." }),
+          { class: "group" },
+          h("h2", { text: "Updates" }),
+          updateRow(update, info, updateActions),
+          toggle("Check for updates", "Asks GitHub for a new version when Courier starts and every few hours. Nothing is downloaded until you say so.", s.check_updates,
+            (v) => onChange({ check_updates: v })),
         ),
+      h(
+        "section",
+        { class: "group" },
+        h("h2", { text: "About" }),
+        h(
+          "button",
+          { class: "row row--link", attrs: { type: "button", "data-focus-key": "open-about" }, on: { click: onAbout } },
+          appIcon("row__icon"),
+          h(
+            "span",
+            { class: "row__text" },
+            h("span", { text: "Courier" }),
+            h("span", { class: "muted", text: info ? `Version ${info.version}` : "Unofficial WhatsApp client" }),
+          ),
+          icon(["M8 5.5L12.5 10L8 14.5"]),
+        ),
+      ),
     ),
   );
 }

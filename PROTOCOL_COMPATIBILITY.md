@@ -73,9 +73,9 @@ is far stronger than having no evidence.
 | --- | --- | --- |
 | 1:1 voice call signalling | Supported and verified (2026-11-06) | `SRC` `src/voip`, events `IncomingCall`, `MissedCall`, `CallEndedElsewhere` |
 | Audio media path | Supported and verified (2026-11-06): PCM frames over MLOW, peer Opus escape decoded | `SRC` `call_pcm`, `accept_pcm`; feature `voip` = `voip-mlow` + `voip-libopus`. The app supplies and consumes PCM |
-| 1:1 video | Partially supported | `SRC` `start_video`, `accept_video`, `stop_video`. `DOC`: "Video takes application-supplied H.264 frames". Encoder and decoder are ours |
+| 1:1 video | Verified 2026-11-12 for video the phone turns on. Video Courier turns on is not decoded by the phone | `SRC` `start_video`, `accept_video`, `stop_video`. `DOC`: "Video takes application-supplied H.264 frames". Encoder and decoder are ours |
 | Group calls | Unknown | `DOC` claims support; `EXT` oxidezap: "Group calls … drawn but disabled" |
-| Screen sharing | API present, unverified | `SRC` `start_screen_share`, `stop_screen_share`. Capture on Wayland needs xdg-desktop-portal ScreenCast via PipeWire |
+| Screen sharing | Verified 2026-11-12 for 1:1 as a source swap, on video the phone turned on. `SRC`: `start_screen_share` requires a group call | `SRC` `start_screen_share`, `stop_screen_share`. Capture on Wayland needs xdg-desktop-portal ScreenCast via PipeWire |
 | Call history | API present, unverified | `SRC` `features/call_log.rs`, events `CallLogSync`, `CallLogHistory` |
 | Browser WebRTC in WebKit | **Not applicable** | The library runs its own relay transport (`webrtc-dtls`, `webrtc-sctp`, UDP relay dialer) in Rust. WebKit's `RTCPeerConnection` cannot speak it. Call media therefore stays in Rust; the frontend only shows call UI |
 | A shipping client doing calls | `EXT` + `REA` | oxidezap claims 1:1 voice and video work. REA plus strings on `oxidezapd` (sha256 `f8b9ff83…e866a`, Evidence `ev_0a0f0fd3…`) found `cpal-0.18.2`, `opus-0.4.0`, `openh264-0.9.9` and only `libasound.so.2` linked. No cargo-auditable metadata, so string hits are observations, not provenance |
@@ -117,4 +117,8 @@ test number.
 | 2026-11-06 | Media send: JPEG, MP3, voice note (Opus/Ogg `ptt`), files | owner's spare number | Supported and verified |
 | 2026-11-06 | Media send: 26 MB FLAC as `AudioMessage` | owner's spare number | Not delivered. Such files are now sent as documents |
 | 2026-11-06 | 1:1 voice call, outgoing and incoming (MLOW/PCM, relay) | owner's spare number | Supported and verified. About 0.1 s from offer to relay; two-way audio with echo cancellation |
+| 2026-11-12 | 1:1 video call from the phone, answered in Courier | owner's spare number | Supported and verified, both pictures and screen share. Crash on answer fixed (stack size) |
+| 2026-11-12 | 1:1 video offer from Courier (`.video()` builder) | owner's spare number | Delivered (receipt) but never rings. Placed as voice, then switched |
+| 2026-11-12 | Switch to video started by Courier (`start_video`) | owner's spare number | Phone accepts and sends its video; our video is received but never decoded |
+| 2026-11-12 | Call audio with video on, MLOW/PCM | owner's spare number | Phone sends low-rate MLOW the library drops: silence. Standard Opus works both ways |
 | 2026-11-06 | QR pairing: link and reconnect (earlier UI test) | unconfirmed (QR scanned during a UI test) | `PairSuccess` and history-sync events arrived. On the next launch the server answered `LoggedOut`. Likely cause: the test closed the app about 6 s after pairing, before the first login finished. Retest pending |

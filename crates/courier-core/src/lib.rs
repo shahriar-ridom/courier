@@ -23,7 +23,8 @@ use courier_ipc::{
     SearchHit, SessionState,
 };
 
-pub use calls::AudioIo;
+pub use calls::{AudioIo, VideoIo};
+pub use whatsapp_rust::voip::VideoFrame;
 
 pub use media::{CACHE_LIMIT, MAX_SEND_BYTES, MediaFile, SendMedia};
 use std::{thread::JoinHandle, time::Duration};
@@ -57,7 +58,8 @@ pub enum CoreEvent {
         sender_name: Option<String>,
         composing: bool,
     },
-    /// New incoming messages in a chat that is neither muted nor archived.
+    /// New incoming messages, or a reaction to one of ours, in a chat that is
+    /// neither muted nor archived.
     Notify(Notification),
     /// The call changed; `None` once it is over.
     Call(Option<CallInfo>),
@@ -73,10 +75,13 @@ pub struct Notification {
     pub chat_name: String,
     pub is_group: bool,
     pub sender_name: Option<String>,
-    /// Text of the newest message, or a media label.
+    /// Text of the newest message, or a media label. For a reaction, of the
+    /// message reacted to.
     pub preview: String,
     /// New messages in this batch for the chat.
     pub count: usize,
+    /// Set when someone reacted to a message of this account.
+    pub reaction: Option<String>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -170,9 +175,13 @@ pub(crate) enum Cmd {
     CallStart {
         chat: String,
         io: AudioIo,
+        video: Option<VideoIo>,
         reply: Reply<CallInfo>,
     },
-    CallAccept(AudioIo, Reply<()>),
+    CallAccept(AudioIo, Option<VideoIo>, Reply<()>),
+    CallVideoStart(VideoIo, Reply<()>),
+    CallVideoAnswer(Option<VideoIo>, Reply<()>),
+    CallVideoSource(courier_ipc::VideoSource, bool, Reply<()>),
     CallDecline(Reply<()>),
     CallHangup(Reply<()>),
     CallMute(bool),
@@ -223,6 +232,12 @@ impl CoreThread {
     }
 }
 
+/// Stack for the core's threads. The library builds a call's media engine
+/// on the stack, at the end of a long chain of futures; with video that
+/// overran the default 2 MiB and killed the process when a video call was
+/// answered (live test, 2026-11-12). The pages are only touched when used.
+const CORE_STACK: usize = 16 * 1024 * 1024;
+
 /// Start the core thread. Storage is resolved immediately; watch the events.
 pub fn start(paths: Paths) -> std::io::Result<(CoreThread, async_channel::Receiver<CoreEvent>)> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -230,10 +245,12 @@ pub fn start(paths: Paths) -> std::io::Result<(CoreThread, async_channel::Receiv
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("courier-core")
+        .thread_stack_size(CORE_STACK)
         .enable_all()
         .build()?;
     let thread = std::thread::Builder::new()
         .name("courier-core".into())
+        .stack_size(CORE_STACK)
         .spawn(move || {
             runtime.block_on(session::Actor::new(paths, events_tx).run(rx));
             // Background tasks (store flushes) get a moment to finish.
@@ -433,12 +450,47 @@ impl Core {
         self.ask(Cmd::CallGet).await
     }
 
-    pub async fn call_start(&self, chat: String, io: AudioIo) -> Result<CallInfo, CoreError> {
-        self.ask(|reply| Cmd::CallStart { chat, io, reply }).await
+    /// Place a call; with `video`, a video call.
+    pub async fn call_start(
+        &self,
+        chat: String,
+        io: AudioIo,
+        video: Option<VideoIo>,
+    ) -> Result<CallInfo, CoreError> {
+        self.ask(|reply| Cmd::CallStart {
+            chat,
+            io,
+            video,
+            reply,
+        })
+        .await
     }
 
-    pub async fn call_accept(&self, io: AudioIo) -> Result<(), CoreError> {
-        self.ask(|reply| Cmd::CallAccept(io, reply)).await
+    /// Answer the ringing call. Without `video`, a video offer is answered
+    /// as a voice call.
+    pub async fn call_accept(&self, io: AudioIo, video: Option<VideoIo>) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::CallAccept(io, video, reply)).await
+    }
+
+    /// Ask the other side to switch the voice call to video.
+    pub async fn call_video_start(&self, io: VideoIo) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::CallVideoStart(io, reply)).await
+    }
+
+    /// Accept (`Some`) or pass over (`None`) the other side's request for video.
+    pub async fn call_video_answer(&self, io: Option<VideoIo>) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::CallVideoAnswer(io, reply)).await
+    }
+
+    /// Tell the core what the shell now feeds into the video source, and
+    /// whether the other side's picture is arriving (`watching`).
+    pub async fn call_video_source(
+        &self,
+        source: courier_ipc::VideoSource,
+        watching: bool,
+    ) -> Result<(), CoreError> {
+        self.ask(|reply| Cmd::CallVideoSource(source, watching, reply))
+            .await
     }
 
     pub async fn call_decline(&self) -> Result<(), CoreError> {

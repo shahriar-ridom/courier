@@ -2,7 +2,7 @@
 //! Commands and protocol events are handled strictly in order, so store
 //! writes see events in the order the library delivered them.
 
-use courier_ipc::{ChatMessage, MessageStatus, QrCode, SessionState, Storage};
+use courier_ipc::{ChatMessage, MessageKind, MessageStatus, QrCode, SessionState, Storage};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::{
@@ -24,7 +24,7 @@ use crate::{
     extract,
     extract::Inbound,
     keys::{self, DbKey, KeyringError},
-    media::{self, Locks, MediaCtx},
+    media::{self, Downloads, Locks, MediaCtx, Reuploads},
     now,
     paths::{self, Paths, StoreFiles},
     store::{NewMessage, Store, StoreError, kind_label},
@@ -59,7 +59,51 @@ pub(crate) struct Actor {
     syncing: bool,
     pending_notice: Option<String>,
     media_locks: Locks,
+    reuploads: Reuploads,
+    downloads: Downloads,
     calls: Calls,
+}
+
+fn preview_text(kind: MessageKind, body: Option<String>) -> String {
+    match (kind_label(kind), body) {
+        (None, Some(text)) => text,
+        (Some(label), Some(c)) if !c.is_empty() => format!("{label}: {c}"),
+        (Some(label), _) => label.to_owned(),
+        (None, None) => String::new(),
+    }
+}
+
+async fn reaction_notification(
+    store: &Store,
+    chat: &str,
+    target: &str,
+    sender: &str,
+    emoji: String,
+    now: i64,
+) -> Option<Notification> {
+    let message = store.message(chat, target).await.ok().flatten()?;
+    if !message.from_me || message.revoked {
+        return None;
+    }
+    let meta = store.chat_meta(chat, now).await.ok().flatten()?;
+    if meta.muted || meta.archived {
+        return None;
+    }
+    let sender_name = if meta.is_group {
+        let name = store.display(sender).await.ok().map(|(name, _)| name);
+        Some(name.unwrap_or_else(|| crate::store::fallback_name(sender)))
+    } else {
+        None
+    };
+    Some(Notification {
+        chat: chat.to_owned(),
+        chat_name: meta.name,
+        is_group: meta.is_group,
+        sender_name,
+        preview: preview_text(message.kind, message.text),
+        count: 1,
+        reaction: Some(emoji),
+    })
 }
 
 fn not_ready(what: &str) -> CoreError {
@@ -85,6 +129,8 @@ impl Actor {
             syncing: false,
             pending_notice: None,
             media_locks: Locks::default(),
+            reuploads: Reuploads::default(),
+            downloads: Downloads::default(),
             calls: Calls::new(),
         }
     }
@@ -549,17 +595,43 @@ impl Actor {
             Cmd::CallGet(reply) => {
                 let _ = reply.send(Ok(self.calls.info()));
             }
-            Cmd::CallStart { chat, io, reply } => {
+            Cmd::CallStart {
+                chat,
+                io,
+                video,
+                reply,
+            } => {
                 let result = match (self.ctx(), self.call_ctx()) {
-                    (Ok(_), Some(ctx)) => self.calls.start(&ctx, chat, io).await,
+                    (Ok(_), Some(ctx)) => self.calls.start(&ctx, chat, io, video).await,
                     (Err(e), _) => Err(e),
                     (_, None) => Err(not_ready("Courier is not connected.")),
                 };
                 let _ = reply.send(result);
             }
-            Cmd::CallAccept(io, reply) => {
+            Cmd::CallAccept(io, video, reply) => {
                 let result = match self.call_ctx() {
-                    Some(ctx) => self.calls.accept(&ctx, io).await,
+                    Some(ctx) => self.calls.accept(&ctx, io, video).await,
+                    None => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallVideoStart(io, reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.video_start(&ctx, io).await,
+                    None => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallVideoAnswer(io, reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.video_answer(&ctx, io).await,
+                    None => Err(not_ready("Courier is not connected.")),
+                };
+                let _ = reply.send(result);
+            }
+            Cmd::CallVideoSource(source, watching, reply) => {
+                let result = match self.call_ctx() {
+                    Some(ctx) => self.calls.video_source(&ctx, source, watching).await,
                     None => Err(not_ready("Courier is not connected.")),
                 };
                 let _ = reply.send(result);
@@ -725,6 +797,8 @@ impl Actor {
             events: self.events.clone(),
             dir: self.paths.media(live.storage == Storage::Ephemeral),
             locks: self.media_locks.clone(),
+            reuploads: self.reuploads.clone(),
+            downloads: self.downloads.clone(),
         })
     }
 
@@ -907,6 +981,12 @@ impl Actor {
                 });
             }
             Event::ClientOutdated(_) => self.set_state(SessionState::Outdated),
+            // The library asks the sender to send it again. Its own log of this
+            // is off, because it also reports repeats (see LOG_FILTER).
+            Event::UndecryptableMessage(m) => {
+                let chat = extract::bare(&m.info.source.chat);
+                tracing::warn!(chat = %crate::Redacted(&chat), "a message couldn't be decrypted yet");
+            }
             Event::Messages(batch) => self.ingest_live(batch).await,
             Event::Receipt(receipt) => self.receipt(receipt).await,
             Event::MarkChatAsReadUpdate(update) => {
@@ -1167,6 +1247,10 @@ impl Actor {
                         .await
                         .unwrap_or(false)
                     {
+                        if live_traffic && !emoji.is_empty() && sender != crate::store::ME {
+                            self.notify_reaction(&store, &chat, &target, &sender, emoji)
+                                .await;
+                        }
                         updated.push((chat, target));
                     }
                 }
@@ -1241,12 +1325,7 @@ impl Actor {
             } else {
                 None
             };
-            let preview = match (kind_label(last.kind), last.body.clone()) {
-                (None, Some(text)) => text,
-                (Some(label), Some(c)) if !c.is_empty() => format!("{label}: {c}"),
-                (Some(label), _) => label.to_owned(),
-                (None, None) => String::new(),
-            };
+            let preview = preview_text(last.kind, last.body.clone());
             self.emit(CoreEvent::Notify(Notification {
                 chat: chat.to_owned(),
                 chat_name: meta.name,
@@ -1254,7 +1333,23 @@ impl Actor {
                 sender_name,
                 preview,
                 count: list.len(),
+                reaction: None,
             }));
+        }
+    }
+
+    /// Someone reacted to a message of ours. Reactions to other people's
+    /// messages in a group stay quiet, as on the phone.
+    async fn notify_reaction(
+        &self,
+        store: &Store,
+        chat: &str,
+        target: &str,
+        sender: &str,
+        emoji: String,
+    ) {
+        if let Some(n) = reaction_notification(store, chat, target, sender, emoji, now()).await {
+            self.emit(CoreEvent::Notify(n));
         }
     }
 
@@ -1516,5 +1611,46 @@ mod tests {
         assert_eq!(qr.modules.len(), (qr.size * qr.size) as usize);
         assert!(qr.modules.chars().all(|c| c == '0' || c == '1'));
         assert_eq!(qr.expires_in, 20);
+    }
+
+    #[tokio::test]
+    async fn only_reactions_to_own_messages_notify() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.db"), &DbKey::random())
+            .await
+            .unwrap();
+        let (group, ada) = ("1@g.us", "2@s.whatsapp.net");
+        let message = |id: &str, from_me: bool| NewMessage {
+            chat: group.into(),
+            id: id.into(),
+            sender: if from_me { crate::store::ME } else { ada }.into(),
+            from_me,
+            ts: 10,
+            kind: MessageKind::Text,
+            body: Some("See you at eight".into()),
+            status: MessageStatus::None,
+            quote: None,
+            media: None,
+        };
+        store
+            .insert_messages(&[message("MINE", true), message("HERS", false)], false)
+            .await
+            .unwrap();
+        store.set_contact(ada, "Ada").await.unwrap();
+        let react =
+            async |id: &str| reaction_notification(&store, group, id, ada, "😂".into(), 20).await;
+
+        let n = react("MINE").await.unwrap();
+        assert_eq!(n.reaction.as_deref(), Some("😂"));
+        assert_eq!(n.sender_name.as_deref(), Some("Ada"));
+        assert_eq!(n.preview, "See you at eight");
+        assert!(react("HERS").await.is_none());
+        assert!(react("UNKNOWN").await.is_none());
+        store
+            .set_chat_flags(group, None, None, Some(-1))
+            .await
+            .unwrap();
+        assert!(react("MINE").await.is_none(), "muted");
+        store.close().await;
     }
 }

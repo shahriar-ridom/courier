@@ -7,12 +7,16 @@ mod attach;
 mod bridge;
 mod call_audio;
 mod call_ctl;
+mod call_video;
 mod config;
 mod desktop;
 mod media;
+mod notify;
 mod scheme;
+mod screencast;
 mod shell;
 mod tray;
+mod update;
 mod voice;
 
 use adw::prelude::*;
@@ -25,19 +29,72 @@ pub const APP_DIR: &str = "courier";
 
 const STYLE: &str = include_str!("style.css");
 
+/// The library logs every refused request and download as an error, also the
+/// ordinary ones: a contact without a profile photo, an expired media link.
+/// Its download log also prints whole media addresses. Courier logs the
+/// failures that matter itself, so these modules stay quiet by default.
+///
+/// The session cipher logs a message that arrives twice, normal after a
+/// reconnect, as four errors with the sender's address and key material. The
+/// library then skips it. Messages that really can't be read are logged by
+/// the core.
+const LOG_FILTER: &str = "courier=info,warn,whatsapp_rust::request=off,\
+    whatsapp_rust::download=off,whatsapp_rust::mediaconn=off,\
+    wacore_libsignal::protocol::session_cipher=off";
+
 fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt};
-    let filter = EnvFilter::try_from_env("COURIER_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("courier=info,warn"));
-    fmt().with_env_filter(filter).with_target(false).init();
+    let filter =
+        EnvFilter::try_from_env("COURIER_LOG").unwrap_or_else(|_| EnvFilter::new(LOG_FILTER));
+    // Standard error, with the rest of the diagnostics (GTK, GStreamer).
+    fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// Log when the GTK thread stops turning for more than two seconds: a frozen
+/// window then shows in the log with a time. Debug builds only.
+#[cfg(debug_assertions)]
+fn watch_main_loop() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let start = std::time::Instant::now();
+    let beat = Arc::new(AtomicU64::new(0));
+    let seen = beat.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+        beat.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        glib::ControlFlow::Continue
+    });
+    let spawned = std::thread::Builder::new()
+        .name("courier-stall-watch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let behind = (start.elapsed().as_millis() as u64)
+                    .saturating_sub(seen.load(Ordering::Relaxed));
+                if behind > 2000 {
+                    tracing::warn!(stalled_ms = behind, "the GTK thread is not responding");
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "no stall watch");
+    }
 }
 
 fn main() -> glib::ExitCode {
     init_logging();
+    update::init();
+    #[cfg(debug_assertions)]
+    watch_main_loop();
 
     let mut args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
-        println!("courier {}", env!("CARGO_PKG_VERSION"));
+        println!("courier {}", update::VERSION);
         return glib::ExitCode::SUCCESS;
     }
     let start_hidden = args.iter().any(|a| a == "--background");
@@ -72,10 +129,18 @@ fn main() -> glib::ExitCode {
         }
         let s = shell::Shell::new(app, config::Config::load());
         install_actions(app, &s);
+        s.connect_notifications();
         *core_slot.borrow_mut() = start_core(&s);
+        update::start(&s);
         let has_tray = start_tray(&s);
         if !(first_activation.replace(false) && start_hidden && has_tray) {
             s.present();
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("COURIER_VIDEO_SELFTEST").is_some() {
+            // Once the page has loaded and asked for the current call.
+            let shell = s.clone();
+            glib::timeout_add_seconds_local_once(3, move || call_ctl::selftest::start(&shell));
         }
         *slot.borrow_mut() = Some(s);
     });
@@ -196,7 +261,14 @@ fn install_actions(app: &adw::Application, shell: &Rc<shell::Shell>) {
             s.web.load_uri(&format!("{}#settings", scheme::HOME));
         }),
     );
-    add("about", &[], Box::new(show_about));
+    add(
+        "about",
+        &[],
+        Box::new(|s| {
+            s.present();
+            s.web.load_uri(&format!("{}#about", scheme::HOME));
+        }),
+    );
 
     // Notification actions carry the chat JID; validate it like any IPC input.
     let add_chat = |name: &str, f: fn(&shell::Shell, &str)| {
@@ -236,26 +308,28 @@ fn install_actions(app: &adw::Application, shell: &Rc<shell::Shell>) {
     };
     add_call("call-accept", true);
     add_call("call-decline", false);
-    add_chat("mark-read", |s, chat| {
-        s.withdraw_notification(chat);
-        if let Some(core) = s.core() {
-            let chat = chat.to_owned();
-            glib::spawn_future_local(async move {
-                if let Err(e) = core.mark_read(chat).await {
-                    tracing::warn!(error = %e, "mark as read from notification failed");
-                }
-            });
-        }
-    });
+    add_chat("mark-read", |s, chat| s.mark_read(chat));
 }
 
-fn show_about(shell: &shell::Shell) {
-    let about = adw::AboutDialog::builder()
-        .application_name("Courier")
-        .application_icon(APP_ID)
-        .version(env!("CARGO_PKG_VERSION"))
-        .comments("A native Linux client for WhatsApp.\n\nUnofficial. Not affiliated with WhatsApp or Meta.")
-        .license_type(gtk::License::MitX11)
-        .build();
-    about.present(Some(&shell.window));
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
+    #[test]
+    fn default_log_drops_only_the_noisy_modules() {
+        let log = tracing_subscriber::registry().with(EnvFilter::new(super::LOG_FILTER));
+        tracing::subscriber::with_default(log, || {
+            assert!(!tracing::enabled!(target: "whatsapp_rust::request", Level::ERROR));
+            assert!(!tracing::enabled!(target: "whatsapp_rust::download", Level::WARN));
+            assert!(!tracing::enabled!(target: "whatsapp_rust::mediaconn", Level::ERROR));
+            assert!(!tracing::enabled!(
+                target: "wacore_libsignal::protocol::session_cipher",
+                Level::ERROR
+            ));
+            assert!(tracing::enabled!(target: "wacore_libsignal::protocol::session", Level::WARN));
+            assert!(tracing::enabled!(target: "whatsapp_rust::client", Level::WARN));
+            assert!(tracing::enabled!(target: "courier_core::media", Level::WARN));
+        });
+    }
 }

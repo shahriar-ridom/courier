@@ -1,0 +1,363 @@
+/* The call screen, the bar while you keep chatting, and video. */
+
+.call {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  justify-items: center;
+  padding: 12px 16px 36px;
+  border-radius: inherit;
+}
+
+/* The person's own photo lights the room, blurred behind a veil. Without a
+ * photo a quiet accent glow stands in. */
+.call__ambient {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 62%);
+}
+
+.call__ambient img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(56px) saturate(1.6);
+  transform: scale(1.4);
+}
+
+.call__ambient:has(img)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--media-veil);
+}
+
+.call__top {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  justify-self: stretch;
+  min-height: 40px;
+}
+
+.call__top .ghost-button,
+.call .call-control__label,
+.call__hint {
+  color: var(--ink);
+}
+
+.call__who {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.call__avatar {
+  width: 136px;
+  height: 136px;
+  margin-bottom: 18px;
+  border-radius: var(--radius-sheet);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 22px 44px -16px color-mix(in srgb, var(--shadow) 60%, transparent);
+  font-size: 2.4rem;
+}
+
+/* Waiting for an answer: rings leave the photo, and nothing else moves. */
+.call__ring {
+  position: relative;
+  isolation: isolate;
+}
+
+:is(.call--ringing, .call--calling, .call--connecting) .call__ring::before,
+:is(.call--ringing, .call--calling, .call--connecting) .call__ring::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 18px;
+  z-index: -1;
+  border-radius: var(--radius-sheet);
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+  animation: ripple 2.6s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+}
+
+:is(.call--ringing, .call--calling, .call--connecting) .call__ring::after {
+  animation-delay: -1.3s;
+}
+
+@keyframes ripple {
+  from { opacity: 0.9; transform: scale(1); }
+  to { opacity: 0; transform: scale(1.6); }
+}
+
+/* Without movement, one still ring says the same. */
+@media (prefers-reduced-motion: reduce) {
+  :is(.call--ringing, .call--calling, .call--connecting) .call__ring::after {
+    animation: none;
+    transform: scale(1.12);
+  }
+}
+
+.call__name {
+  overflow-wrap: anywhere;
+}
+
+.call__status {
+  min-height: 1.45em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.call__bottom {
+  display: grid;
+  justify-items: center;
+  gap: 18px;
+}
+
+.call__controls {
+  display: flex;
+  justify-content: center;
+  gap: 28px;
+}
+
+.call-control {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  min-width: 72px;
+}
+
+.call-control__label {
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.call-button {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--rim);
+  border-radius: 50%;
+  background: var(--raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.call-button .icon {
+  width: 24px;
+  height: 24px;
+}
+
+.call-button:hover,
+.call-button:focus-visible {
+  background: var(--raised-hover);
+}
+
+.call-button:active {
+  background: var(--pressed);
+}
+
+.call-button--on {
+  background: var(--play-bg);
+  color: var(--play-fg);
+}
+
+.call-button--accept,
+.call-button--danger {
+  border-color: transparent;
+  color: #fff;
+}
+
+.call-button--accept .icon,
+.call-button--danger .icon {
+  fill: currentColor;
+}
+
+.call-button--accept {
+  background: var(--ok-fill);
+}
+
+.call-button--accept:hover,
+.call-button--accept:focus-visible {
+  background: color-mix(in srgb, var(--ok-fill), black 12%);
+}
+
+.call-button--danger {
+  background: var(--destructive-bg);
+}
+
+.call-button--danger:hover,
+.call-button--danger:focus-visible {
+  background: color-mix(in srgb, var(--destructive-bg), black 12%);
+}
+
+.call-button:disabled {
+  box-shadow: none;
+  opacity: 0.45;
+}
+
+.call__hint {
+  max-width: 38ch;
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+/* The other side asks to switch a voice call to video. */
+.call__ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--rim);
+  border-radius: var(--radius-pop);
+  background: var(--plate);
+  box-shadow: var(--shadow-glass);
+  animation:
+    rise var(--t-spring) var(--spring),
+    fade 200ms ease-out;
+}
+
+.call__ask span {
+  margin-right: 8px;
+}
+
+@media (max-width: 520px) {
+  .call__controls {
+    gap: 6px;
+  }
+}
+
+/* ---- Video ----------------------------------------------------------------
+ * The shell paints the picture in a native layer under the page. `html.stage`
+ * (set from main.ts) leaves everything above it unpainted, and the call
+ * screen takes the whole window: the other side's picture fills it, this
+ * side's sits top right in a 192 x 144 frame the shell places 16 px in
+ * (call_video::Stage). Scrims keep the controls readable over any picture,
+ * and .scope-dark keeps them dark in both themes. */
+
+html.stage {
+  background: transparent;
+}
+
+html.stage .shell {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+}
+
+html.stage .sidebar {
+  display: none;
+}
+
+html.stage .main {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.call--video {
+  color: var(--ink);
+}
+
+.call--video::before,
+.call--video::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.call--video::before {
+  top: 0;
+  height: 120px;
+  background: linear-gradient(rgb(0 0 0 / 0.6), transparent);
+}
+
+.call--video::after {
+  bottom: 0;
+  height: 240px;
+  background: linear-gradient(transparent, rgb(0 0 0 / 0.75));
+}
+
+/* Keep clear of this side's picture in the corner. */
+.call--video .call__top {
+  padding-inline-end: 212px;
+}
+
+.call__caption {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 0.6);
+}
+
+.call__caption .call__name {
+  overflow: hidden;
+  font-size: var(--text-lg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call__caption .call__status {
+  white-space: nowrap;
+}
+
+.call--video .call-button--plain:not(.call-button--on) {
+  background: rgb(40 41 49 / 0.82);
+}
+
+.call--video .call-button--plain:not(.call-button--on, :disabled):is(:hover, :focus-visible) {
+  background: rgb(66 68 80 / 0.92);
+}
+
+/* ---- Collapsed call: a bar you can click to return ---------------------------- */
+
+.call-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  margin: 8px 8px 0;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  text-align: start;
+  animation:
+    drop var(--t-spring) var(--spring),
+    fade 200ms ease-out;
+}
+
+.call-bar:hover,
+.call-bar:focus-visible {
+  background: color-mix(in srgb, var(--accent-fill), black 10%);
+}
+
+.call-bar .icon {
+  fill: currentColor;
+  stroke: none;
+}
+
+.call-bar__status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.call-bar__hint {
+  flex: none;
+  font-size: var(--text-sm);
+}

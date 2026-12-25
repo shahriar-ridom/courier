@@ -1,0 +1,36 @@
+#!/bin/sh
+# WebKit starts its web process and D-Bus proxy through bwrap. Neither sandbox
+# has the AppImage or a shell in it, so add the image, read-only, and start the
+# real program directly instead of the script in front of it.
+n=$#
+while [ "$n" -gt 0 ]; do
+  arg=$1
+  shift
+  n=$((n - 1))
+  if [ "$arg" = -- ] && [ "$n" -gt 0 ]; then
+    program=$APPDIR/usr/lib/real/${1##*/}
+    shift
+    n=$((n - 1))
+    set -- "$@" --ro-bind "$APPDIR" "$APPDIR" --chdir "$APPDIR" --
+    if [ -n "${COURIER_COMPAT:-}" ]; then
+      set -- "$@" "$COURIER_COMPAT/ld-linux-x86-64.so.2" --library-path "$COURIER_COMPAT"
+    fi
+    set -- "$@" "$program"
+    # The rest belongs to the program.
+    while [ "$n" -gt 0 ]; do
+      arg=$1
+      shift
+      n=$((n - 1))
+      set -- "$@" "$arg"
+    done
+  else
+    set -- "$@" "$arg"
+  fi
+done
+# The system's own copy first: it may have the AppArmor permission that the one
+# in here lacks.
+if [ -x /usr/bin/bwrap ]; then exec /usr/bin/bwrap "$@"; fi
+if [ -n "${COURIER_COMPAT:-}" ]; then
+  exec "$COURIER_COMPAT/ld-linux-x86-64.so.2" --library-path "$COURIER_COMPAT" "$APPDIR/usr/lib/real/bwrap" "$@"
+fi
+exec "$APPDIR/usr/lib/real/bwrap" "$@"

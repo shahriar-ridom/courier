@@ -3,8 +3,11 @@
 
 import type { ChatMessage, ChatSummary, MessageKind, MessageStatus, PickedFile, SearchHit } from "../ipc/generated";
 import { h, icon, icons } from "./dom";
-import { formatDuration, formatSize, mediaBlock, mediaIcons, openViewer, type MediaActions } from "./media";
-import { openMenu, type MenuItem } from "./menu";
+import { openEmojiPicker } from "./emoji";
+import { formatDuration, formatSize, mediaBlock, mediaIcons, type MediaActions } from "./media";
+import { confirmAction, openMenu, type MenuItem } from "./menu";
+import { enter, Glide, reorder } from "./motion";
+import { openViewer } from "./viewer";
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const weekdayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short" });
@@ -69,19 +72,67 @@ function monogram(name: string): string {
   return (letters[0]! + (letters.length > 1 ? letters[letters.length - 1]! : "")).toUpperCase();
 }
 
-/** Stable hue per chat so monograms are tellable apart; tinted, never loud. */
-function hue(id: string): number {
+/** One of seven stable colours per person, so they are tellable apart. */
+function tag(id: string): string {
   let n = 0;
   for (const c of id) n = (n * 31 + c.charCodeAt(0)) >>> 0;
-  return n % 360;
+  return `tag-${n % 7}`;
+}
+
+/** Message text with web links as anchors; main.ts opens them in the browser. */
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** How many emoji a message is made of, if it is one to three and nothing else. */
+function onlyEmoji(text: string): number {
+  // The longest emoji (families, flags of nations) stay under 40 units.
+  if (!text || text.length > 140) return 0;
+  let count = 0;
+  for (const { segment } of graphemes.segment(text.trim())) {
+    if (/^\s+$/.test(segment)) continue;
+    const emoji =
+      /^(\p{RI}{2}|[0-9#*]\ufe0f?\u20e3)$/u.test(segment) ||
+      // Signs like \u00a9 are pictures only when marked as such; some phones
+      // send a plain heart.
+      (/^\p{Extended_Pictographic}/u.test(segment) && /\p{Emoji_Presentation}|\ufe0f|\p{Emoji_Modifier}|^\u2764$/u.test(segment));
+    if (!emoji || ++count > 3) return 0;
+  }
+  return count;
+}
+
+function linked(text: string): Node[] {
+  const out: Node[] = [];
+  let at = 0;
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"]+/gi)) {
+    // Punctuation that ends the sentence is not part of the address.
+    let url = m[0].replace(/[.,;:!?'\u2019\u201d]+$/, "");
+    if (url.endsWith(")") && !url.includes("(")) url = url.slice(0, -1);
+    if (!URL.canParse(url)) continue;
+    out.push(document.createTextNode(text.slice(at, m.index)), h("a", { text: url, attrs: { href: url, tabindex: "-1" } }));
+    at = m.index + url.length;
+  }
+  out.push(document.createTextNode(text.slice(at)));
+  return out;
+}
+
+/** Make `wanted` the children of `parent`. Touch only what differs, so
+ * everything else stays in the document. */
+function place(parent: HTMLElement, wanted: HTMLElement[]): void {
+  const stay = new Set<Element>(wanted);
+  for (const el of [...parent.children]) if (!stay.has(el)) el.remove();
+  let at = parent.firstElementChild;
+  for (const el of wanted) {
+    // `at` itself moves further down: step over it, not move all the rest up.
+    if (at && el !== at && at.nextElementSibling === el) at = el;
+    if (el === at) at = at.nextElementSibling;
+    else parent.insertBefore(el, at);
+  }
 }
 
 /** Photo when cached, monogram otherwise (and when the photo fails to load). */
 export function avatar(chat: Pick<ChatSummary, "id" | "name" | "avatar">, size: "sm" | "md" = "md"): HTMLElement {
-  const el = h("span", { class: `avatar avatar--${size}`, attrs: { "aria-hidden": "true" }, text: monogram(chat.name) });
-  el.style.setProperty("--avatar-hue", String(hue(chat.id)));
+  const el = h("span", { class: `avatar avatar--${size} ${tag(chat.id)}`, attrs: { "aria-hidden": "true" }, text: monogram(chat.name) });
   if (chat.avatar) {
-    const img = h("img", { attrs: { src: chat.avatar, alt: "", loading: "lazy", decoding: "async" } });
+    const img = h("img", { attrs: { src: chat.avatar, alt: "", loading: "lazy", decoding: "sync" } });
     img.addEventListener("load", () => el.classList.add("avatar--photo"));
     img.addEventListener("error", () => img.remove());
     el.append(img);
@@ -129,14 +180,27 @@ export interface ChatListProps {
   onHit(hit: SearchHit): void;
 }
 
+/** A chat's row, kept while the chat exists so its photo never reloads. */
+interface Row {
+  el: HTMLElement;
+  main: HTMLElement;
+  photo: HTMLElement;
+  photoKey: string;
+  key: string;
+  unread: number;
+}
+
 export class ChatList {
   readonly el: HTMLElement;
+  private rows = new Map<string, Row>();
   private chats = new Map<string, ChatSummary>();
   private selected: string | null = null;
   private query = "";
   private hits: SearchHit[] = [];
   private archivedView = false;
   private typing = new Set<string>();
+  /** Which list was shown last, and its chats in order. */
+  private shown = { list: "", order: "" };
 
   constructor(private readonly props: ChatListProps) {
     this.el = h("div", { class: "chatlist" });
@@ -190,6 +254,7 @@ export class ChatList {
   showArchived(on: boolean): void {
     this.archivedView = on;
     this.render();
+    enter(this.el, { x: on ? 16 : -16 });
     this.el.querySelector<HTMLElement>(".chatrow, .archive-row")?.focus();
   }
 
@@ -223,8 +288,8 @@ export class ChatList {
           h(
             "div",
             { class: "sidebar__empty" },
-            h("p", { text: "Nothing matches" }),
-            h("p", { class: "muted", text: "Search looks at chat names and the text of messages saved on this computer." }),
+            h("p", { text: "No matches" }),
+            h("p", { class: "muted", text: "Search covers chat names and messages saved on this computer." }),
           ),
         );
       }
@@ -244,7 +309,7 @@ export class ChatList {
           ),
         );
         nodes.push(...this.sorted(archived).map((c) => this.row(c)));
-        if (!archived.length) nodes.push(h("p", { class: "sidebar__empty muted", text: "No archived chats." }));
+        if (!archived.length) nodes.push(h("div", { class: "sidebar__empty" }, h("p", { text: "No archived chats" }), h("p", { class: "muted", text: "Right-click a chat to archive it." })));
       } else {
         if (archived.length) {
           const unread = archived.filter((c) => c.unread > 0).length;
@@ -276,7 +341,15 @@ export class ChatList {
         }
       }
     }
-    this.el.replaceChildren(...nodes);
+    for (const id of this.rows.keys()) if (!this.chats.has(id)) this.rows.delete(id);
+    // Chats slide to their new places when they change order. Another list,
+    // or a filter that follows typing, just shows.
+    const list = this.query ? `?${this.query}` : String(this.archivedView);
+    const order = nodes.map((n) => n.dataset.chat ?? "").join();
+    const moved = !this.query && this.shown.list === list && this.shown.order !== order;
+    this.shown = { list, order };
+    if (moved && this.el.parentElement) reorder(this.el, this.el.parentElement, () => place(this.el, nodes));
+    else place(this.el, nodes);
 
     // One tab stop for the list: the focused or selected row, else the first.
     const rows = [...this.el.querySelectorAll<HTMLElement>(".chatrow, .archive-row, .hitrow")];
@@ -284,10 +357,8 @@ export class ChatList {
       rows.find((r) => focusedChat && r.dataset.chat === focusedChat && !r.classList.contains("hitrow")) ??
       rows.find((r) => r.getAttribute("aria-current") === "true") ??
       rows[0];
-    if (current) {
-      current.tabIndex = 0;
-      if (hadFocus) current.focus({ preventScroll: true });
-    }
+    for (const r of rows) r.tabIndex = r === current ? 0 : -1;
+    if (current && hadFocus) current.focus({ preventScroll: true });
   }
 
   private row(c: ChatSummary): HTMLElement {
@@ -299,48 +370,66 @@ export class ChatList {
     if (c.pinned) flags.push("pinned");
     if (muted) flags.push("muted");
     if (c.unread > 0) flags.push(`${c.unread} unread`);
-    const row = h(
-      "button",
-      {
-        class: `chatrow${selected ? " chatrow--selected" : ""}${c.unread > 0 ? " chatrow--unread" : ""}`,
-        attrs: {
-          type: "button",
-          "aria-current": String(selected),
-          "aria-label": [c.name, ...flags].join(", "),
-          tabindex: "-1",
-          "data-chat": c.id,
-        },
-        on: {
-          click: () => this.props.onSelect(c.id),
-          contextmenu: (e) => {
-            e.preventDefault();
-            this.props.onMenu(c, row, { x: e.clientX, y: e.clientY });
+    const when = shortWhen(c.last_ts);
+    const label = [c.name, ...flags].join(", ");
+    const photoKey = JSON.stringify([c.name, c.avatar]);
+    const key = JSON.stringify([selected, label, preview, typing, when]);
+
+    let row = this.rows.get(c.id);
+    if (!row) {
+      const photo = avatar(c);
+      const main = h("span", { class: "chatrow__main" });
+      const el = h(
+        "button",
+        {
+          attrs: { type: "button", tabindex: "-1", "data-chat": c.id },
+          on: {
+            click: () => this.props.onSelect(c.id),
+            contextmenu: (e) => {
+              e.preventDefault();
+              const chat = this.chats.get(c.id);
+              if (chat) this.props.onMenu(chat, el, { x: e.clientX, y: e.clientY });
+            },
           },
         },
-      },
-      avatar(c),
+        photo,
+        main,
+      );
+      row = { el, main, photo, photoKey, key: "", unread: c.unread };
+      this.rows.set(c.id, row);
+    }
+    if (row.photoKey !== photoKey) {
+      const photo = avatar(c);
+      row.photo.replaceWith(photo);
+      row.photo = photo;
+      row.photoKey = photoKey;
+    }
+    if (row.key === key) return row.el;
+    row.key = key;
+    const more = c.unread > row.unread;
+    row.unread = c.unread;
+    row.el.className = `chatrow${selected ? " chatrow--selected" : ""}${c.unread > 0 ? " chatrow--unread" : ""}`;
+    row.el.setAttribute("aria-current", String(selected));
+    row.el.setAttribute("aria-label", label);
+    row.main.replaceChildren(
       h(
         "span",
-        { class: "chatrow__main" },
-        h(
-          "span",
-          { class: "chatrow__top" },
-          h("span", { class: "chatrow__name", text: c.name }),
-          c.pinned ? icon(extraIcons.pin) : null,
-          muted ? icon(extraIcons.mute) : null,
-          h("span", { class: "chatrow__when", text: shortWhen(c.last_ts) }),
-        ),
-        h(
-          "span",
-          { class: "chatrow__bottom" },
-          h("span", { class: `chatrow__preview${typing ? " chatrow__preview--typing" : ""}`, text: preview }),
-          c.unread > 0
-            ? h("span", { class: `postmark${muted ? " postmark--muted" : ""}`, text: c.unread > 99 ? "99+" : String(c.unread) })
-            : null,
-        ),
+        { class: "chatrow__top" },
+        h("span", { class: "chatrow__name", text: c.name }),
+        c.pinned ? icon(extraIcons.pin) : null,
+        muted ? icon(extraIcons.mute) : null,
+        h("span", { class: "chatrow__when", text: when }),
+      ),
+      h(
+        "span",
+        { class: "chatrow__bottom" },
+        h("span", { class: `chatrow__preview${typing ? " chatrow__preview--typing" : ""}`, text: preview }),
+        c.unread > 0
+          ? h("span", { class: `unread${muted ? " unread--muted" : ""}${more ? " unread--new" : ""}`, text: c.unread > 99 ? "99+" : String(c.unread) })
+          : null,
       ),
     );
-    return row;
+    return row.el;
   }
 
   private hitRow(hit: SearchHit): HTMLElement {
@@ -406,11 +495,15 @@ export interface ConversationActions {
   notice(message: string): void;
   media: MediaActions;
   pick(): Promise<PickedFile[]>;
+  /** Files or a picture on the clipboard; nothing if it holds text. */
+  paste(): Promise<PickedFile[]>;
   discard(tokens: string[]): void;
   sendMedia(chat: string, token: string, caption: string | undefined, asDocument: boolean): Promise<ChatMessage>;
   voiceStart(chat: string): Promise<void>;
   voiceStop(cancel: boolean): Promise<void>;
-  call(chat: string): void;
+  call(chat: string, video: boolean): void;
+  /** Leave the chat for the list (narrow windows show one at a time). */
+  back(): void;
 }
 
 type Mode = { kind: "reply"; message: ChatMessage } | { kind: "edit"; message: ChatMessage } | null;
@@ -419,6 +512,7 @@ export class Conversation {
   readonly el: HTMLElement;
   private readonly headerAvatar: HTMLElement;
   private readonly callButton: HTMLButtonElement;
+  private readonly videoButton: HTMLButtonElement;
   private readonly title: HTMLElement;
   private readonly subtitle: HTMLElement;
   private readonly list: HTMLElement;
@@ -428,7 +522,17 @@ export class Conversation {
   private chat: ChatSummary | null = null;
   private messages: ChatMessage[] = [];
   private exhausted = false;
-  private loading = false;
+  private loading: { chat: string; done: Promise<void> } | null = null;
+  /** Whose photo the header shows, so typing and new messages leave it alone. */
+  private headerPhoto = "";
+  /** Rendered pieces by key, reused while nothing about them changed. */
+  private nodes = new Map<string, HTMLElement>();
+  private attachments = new Map<string, HTMLElement>();
+  /** When messages arrived, for those still easing in. */
+  private born = new Map<string, number>();
+  /** Reactions each message had when last drawn, to spot a new one. */
+  private reacted = new Map<string, Set<string>>();
+  private readonly glide: Glide;
   private mode: Mode = null;
   private current: string | null = null;
   private typers = new Map<string, { name: string; timer: number }>();
@@ -440,6 +544,8 @@ export class Conversation {
   private readonly asFiles: HTMLInputElement;
   private readonly attachButton: HTMLButtonElement;
   private readonly micButton: HTMLButtonElement;
+  private readonly emojiButton: HTMLButtonElement;
+  private readonly dropEl = h("div", { class: "conv__drop", attrs: { "aria-hidden": "true" } }, h("p", {}, icon(mediaIcons.clip), "Drop to attach"));
   private readonly composerRow: HTMLElement;
   private readonly recorder: HTMLElement;
   private readonly recTime: HTMLElement;
@@ -455,11 +561,20 @@ export class Conversation {
     this.callButton = h(
       "button",
       {
-        class: "ghost-button ghost-button--icon conv__call",
+        class: "ghost-button ghost-button--icon",
         attrs: { type: "button", "aria-label": "Voice call", title: "Voice call" },
-        on: { click: () => this.chat && this.actions.call(this.chat.id) },
+        on: { click: () => this.chat && this.actions.call(this.chat.id, false) },
       },
-      icon(["M5.5 3.5h2.5l1.2 3.4l-1.7 1.2a9 9 0 0 0 4.4 4.4l1.2-1.7l3.4 1.2v2.5a1.5 1.5 0 0 1-1.6 1.5A13 13 0 0 1 4 5.1a1.5 1.5 0 0 1 1.5-1.6z"]),
+      icon(icons.phone),
+    );
+    this.videoButton = h(
+      "button",
+      {
+        class: "ghost-button ghost-button--icon",
+        attrs: { type: "button", "aria-label": "Video call", title: "Video call" },
+        on: { click: () => this.chat && this.actions.call(this.chat.id, true) },
+      },
+      icon(["M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h6.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z", "M13 8.8l3.5-2.3v7L13 11.2"]),
     );
     this.title = h("h1", { class: "conv__title", attrs: { id: "conv-title" } });
     this.subtitle = h("p", { class: "conv__subtitle muted", attrs: { "aria-live": "polite" } });
@@ -467,6 +582,7 @@ export class Conversation {
       class: "conv__list",
       attrs: { role: "log", "aria-labelledby": "conv-title" },
     });
+    this.glide = new Glide(this.list);
     this.list.addEventListener("scroll", () => {
       if (this.list.scrollTop < 120) void this.loadOlder();
     });
@@ -480,7 +596,7 @@ export class Conversation {
       h("span", { class: "typing-bubble__dots" }, h("span"), h("span"), h("span")),
     );
     this.typingBubble.addEventListener("transitionend", () => {
-      if (!this.typingBubble.classList.contains("typing-bubble--shown")) this.typingBubble.remove();
+      if (!this.typingBubble.classList.contains("typing-bubble--shown")) this.follow(() => this.typingBubble.remove());
     });
     this.modeBar = h("div", { class: "composer__mode" });
     this.modeBar.hidden = true;
@@ -493,6 +609,7 @@ export class Conversation {
       this.noteTyping();
       this.updateSendMode();
     });
+    this.input.addEventListener("paste", (e) => this.onPaste(e));
     this.input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -512,13 +629,13 @@ export class Conversation {
     });
     this.sendButton = h(
       "button",
-      { class: "composer__send", attrs: { type: "button", "aria-label": "Send" }, on: { click: () => void this.submit() } },
+      { class: "composer__send", attrs: { type: "button", "aria-label": "Send", title: "Send (Return)" }, on: { click: () => void this.submit() } },
       icon(["M3.5 10h12", "M10.5 4.5L16 10l-5.5 5.5"]),
     );
     this.micButton = h(
       "button",
       {
-        class: "composer__send",
+        class: "ghost-button ghost-button--icon",
         attrs: { type: "button", "aria-label": "Record a voice note", title: "Record a voice note" },
         on: { click: () => void this.startRecording() },
       },
@@ -527,13 +644,25 @@ export class Conversation {
     this.attachButton = h(
       "button",
       {
-        class: "ghost-button ghost-button--icon composer__attach",
+        class: "ghost-button ghost-button--icon",
         attrs: { type: "button", "aria-label": "Attach files", title: "Attach files" },
         on: { click: () => void this.attach() },
       },
       icon(mediaIcons.clip),
     );
-    this.asFiles = h("input", { attrs: { type: "checkbox", id: "send-as-files" } });
+    this.emojiButton = h(
+      "button",
+      {
+        class: "ghost-button ghost-button--icon",
+        attrs: { type: "button", "aria-label": "Emoji", title: "Emoji", "aria-haspopup": "dialog" },
+        on: {
+          click: () =>
+            openEmojiPicker(this.emojiButton, { stay: true, restore: this.input, onPick: (emoji) => this.insert(emoji) }),
+        },
+      },
+      icon(extraIcons.smile),
+    );
+    this.asFiles = h("input", { class: "check", attrs: { type: "checkbox", id: "send-as-files" } });
     this.trayEl = h("div", { class: "tray", attrs: { "aria-label": "Files to send" } });
     this.trayEl.hidden = true;
     this.recTime = h("span", { class: "recorder__time", text: "0:00" });
@@ -545,7 +674,7 @@ export class Conversation {
         "button",
         {
           class: "ghost-button ghost-button--icon",
-          attrs: { type: "button", "aria-label": "Discard recording" },
+          attrs: { type: "button", "aria-label": "Discard recording", title: "Discard recording (Esc)" },
           on: { click: () => void this.stopRecording(true) },
         },
         icon(mediaIcons.trash),
@@ -557,7 +686,7 @@ export class Conversation {
         "button",
         {
           class: "composer__send",
-          attrs: { type: "button", "aria-label": "Send voice note" },
+          attrs: { type: "button", "aria-label": "Send voice note", title: "Send voice note" },
           on: { click: () => void this.stopRecording(false) },
         },
         icon(["M3.5 10h12", "M10.5 4.5L16 10l-5.5 5.5"]),
@@ -571,20 +700,58 @@ export class Conversation {
         void this.stopRecording(true);
       }
     });
-    this.composerRow = h("div", { class: "composer__row" }, this.attachButton, this.input, this.sendButton, this.micButton);
+    this.composerRow = h("div", { class: "composer__row" }, this.attachButton, this.emojiButton, this.input, this.sendButton, this.micButton);
+    const composer = h("div", { class: "composer" }, this.modeBar, this.trayEl, this.composerRow, this.recorder);
     this.el = h(
       "section",
       { class: "conv", attrs: { "aria-labelledby": "conv-title" } },
       h(
         "header",
         { class: "conv__header" },
+        h(
+          "button",
+          {
+            class: "ghost-button ghost-button--icon conv__back",
+            attrs: { type: "button", "aria-label": "Back to chats", title: "Back to chats (Esc)" },
+            on: { click: () => this.actions.back() },
+          },
+          icon(icons.back),
+        ),
         this.headerAvatar,
         h("div", { class: "conv__heading" }, this.title, this.subtitle),
+        this.videoButton,
         this.callButton,
       ),
       this.list,
-      h("div", { class: "composer" }, this.modeBar, this.trayEl, this.composerRow, this.recorder),
+      composer,
+      this.dropEl,
     );
+    // The log runs beneath the composer, so its end keeps clear by the
+    // composer's height. Neither that growing (files, a reply, long text) nor
+    // the window shrinking may cover the newest message for someone reading it.
+    let height = 0;
+    let room = 0;
+    const sizes = new ResizeObserver(() => {
+      const { scrollHeight, scrollTop, clientHeight } = this.list;
+      const covered = composer.offsetHeight;
+      if (!clientHeight || !covered) return;
+      const atEnd = this.glide.active || (height > 0 && scrollHeight - scrollTop - height < 80);
+      const grew = covered !== room;
+      const settle = (): void => {
+        this.el.style.setProperty("--composer-height", `${covered}px`);
+        if (atEnd) this.list.scrollTop = this.list.scrollHeight;
+      };
+      // Resizing the window tracks the pointer; only the composer glides.
+      if (grew && room && atEnd) this.follow(settle, true);
+      else settle();
+      height = clientHeight;
+      room = covered;
+    });
+    sizes.observe(composer);
+    sizes.observe(this.list, { box: "border-box" });
+    this.composerRow.addEventListener("click", (e) => {
+      if (e.target === this.composerRow) this.input.focus();
+    });
     this.updateSendMode();
   }
 
@@ -610,9 +777,16 @@ export class Conversation {
     this.setMode(null);
     this.input.value = "";
     this.autosize();
+    this.nodes.clear();
+    this.attachments.clear();
+    this.born.clear();
+    this.reacted.clear();
+    this.glide.stop();
     this.list.replaceChildren();
     await this.loadOlder();
+    if (this.chat?.id !== chat.id) return;
     this.list.scrollTop = this.list.scrollHeight;
+    enter(this.list, { y: 8 });
   }
 
   close(): void {
@@ -625,8 +799,10 @@ export class Conversation {
 
   private updateSendMode(): void {
     const empty = !this.input.value.trim() && this.tray.length === 0 && this.mode?.kind !== "edit";
+    if (this.sendButton.hidden === empty) return;
     this.sendButton.hidden = empty;
     this.micButton.hidden = !empty;
+    enter(empty ? this.micButton : this.sendButton, { scale: 0.5 }, "pop");
   }
 
   private async attach(): Promise<void> {
@@ -637,7 +813,31 @@ export class Conversation {
     }
   }
 
-  /** Files picked or dropped; they wait in the tray until sent. */
+  /** Pictures and files on the clipboard go to the tray, text to the input. */
+  private onPaste(e: ClipboardEvent): void {
+    const data = e.clipboardData;
+    if (!data || !this.chat || this.recording) return;
+    const text = data.getData("text/plain");
+    if (text && !data.types.includes("Files") && !data.types.includes("text/uri-list")) return;
+    // Only the shell can tell files from a copied link, or read their paths.
+    e.preventDefault();
+    const chat = this.chat.id;
+    void this.actions
+      .paste()
+      .catch(() => [])
+      .then((files) => {
+        if (this.chat?.id !== chat) this.actions.discard(files.map((f) => f.token));
+        else if (files.length) this.addFiles(files);
+        else if (text) this.insert(text);
+      });
+  }
+
+  /** Files are being dragged over the window: show where they will go. */
+  dropCue(over: boolean): void {
+    this.dropEl.classList.toggle("conv__drop--over", over);
+  }
+
+  /** Files picked, pasted or dropped; they wait in the tray until sent. */
   addFiles(files: PickedFile[]): void {
     if (!files.length || !this.chat) return;
     if (this.mode?.kind === "edit") this.setMode(null);
@@ -666,13 +866,13 @@ export class Conversation {
         h("span", {
           class: "tray__size muted",
           // Mirrors the core: phones drop inline media over 16 MB.
-          text: f.kind !== "document" && f.size > 16 * 1024 * 1024 ? `${formatSize(f.size)}, sends as a file` : formatSize(f.size),
+          text: f.kind !== "document" && f.size > 16 * 1024 * 1024 ? `${formatSize(f.size)} · sends as a file` : formatSize(f.size),
         }),
         h(
           "button",
           {
             class: "ghost-button ghost-button--icon",
-            attrs: { type: "button", "aria-label": `Remove ${f.name}` },
+            attrs: { type: "button", "aria-label": `Remove ${f.name}`, title: "Remove" },
             on: {
               click: () => {
                 const [gone] = this.tray.splice(i, 1);
@@ -757,10 +957,12 @@ export class Conversation {
     if (mine.length === 0) return;
     for (const m of mine) if (!m.from_me) this.clearTyper(m.sender);
     const atBottom = this.nearBottom();
+    for (const m of mine) this.born.set(m.id, performance.now());
     this.messages.push(...mine);
     this.messages.sort((a, b) => a.ts - b.ts);
-    this.render();
-    if (atBottom || mine.some((m) => m.from_me)) this.list.scrollTop = this.list.scrollHeight;
+    const stick = atBottom || mine.some((m) => m.from_me);
+    if (stick) this.follow(() => this.render(), true);
+    else this.render();
   }
 
   update(messages: ChatMessage[]): void {
@@ -818,7 +1020,36 @@ export class Conversation {
     this.updateTypingBubble();
   }
 
+  /** Where the log is scrolled to; Infinity while it follows the newest message. */
+  get scroll(): number {
+    return this.nearBottom() ? Infinity : this.list.scrollTop;
+  }
+
+  set scroll(top: number) {
+    this.list.scrollTop = Math.min(top, this.list.scrollHeight);
+  }
+
+  /** Make a change that moves the log, then let it glide there. With `toEnd`
+   * it ends up scrolled to the newest message. */
+  private follow(change: () => void, toEnd = this.nearBottom()): void {
+    const off = this.glide.stop();
+    const anchor = [...this.list.querySelectorAll<HTMLElement>(".bubble")].pop();
+    const before = anchor?.getBoundingClientRect().top;
+    change();
+    if (!toEnd) return;
+    this.list.scrollTop = this.list.scrollHeight;
+    if (!anchor || before === undefined) return;
+    // The change may have rebuilt that bubble.
+    const now = anchor.isConnected ? anchor : this.list.querySelector(`[data-id="${CSS.escape(anchor.dataset.id ?? "")}"]`);
+    if (!now) return;
+    const by = before + off - now.getBoundingClientRect().top;
+    // From far up the log, arrive rather than race past everything.
+    this.glide.start(Math.max(-240, Math.min(240, by)));
+  }
+
   private nearBottom(): boolean {
+    // Mid-glide the shifted content counts as overflow, so don't measure.
+    if (this.glide.active) return true;
     return this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 80;
   }
 
@@ -830,20 +1061,15 @@ export class Conversation {
       if (!bubble.isConnected) return;
       bubble.classList.remove("typing-bubble--shown");
       // No transition runs under reduced motion; remove at once then.
-      if (getComputedStyle(bubble).transitionDuration === "0s") bubble.remove();
+      if (getComputedStyle(bubble).transitionDuration.startsWith("0s")) bubble.remove();
       return;
     }
     this.typingName.textContent = this.chat?.is_group ? names.join(", ") : "";
     this.typingName.hidden = !this.chat?.is_group;
     if (bubble.isConnected && bubble.classList.contains("typing-bubble--shown")) return;
-    const stick = this.nearBottom();
-    this.list.append(bubble);
-    if (stick) this.list.scrollTop = this.list.scrollHeight;
+    this.follow(() => this.list.append(bubble));
     // Next frame, so the entrance transition starts from the hidden pose.
-    requestAnimationFrame(() => {
-      bubble.classList.add("typing-bubble--shown");
-      if (stick) this.list.scrollTop = this.list.scrollHeight;
-    });
+    requestAnimationFrame(() => bubble.classList.add("typing-bubble--shown"));
   }
 
   /** Scroll to a message, loading older pages until it appears. */
@@ -857,7 +1083,9 @@ export class Conversation {
       return;
     }
     this.setCurrent(id);
+    this.glide.stop();
     el.scrollIntoView({ block: "center" });
+    enter(this.list);
     el.classList.remove("bubble--flash");
     void el.offsetWidth;
     el.classList.add("bubble--flash");
@@ -867,12 +1095,18 @@ export class Conversation {
   /** Calls need a connection, a one-to-one chat and no call already running. */
   setCallAvailable(available: boolean): void {
     this.callButton.disabled = !available;
+    this.videoButton.disabled = !available;
   }
 
   private updateHeader(): void {
     if (!this.chat) return;
     this.callButton.hidden = this.chat.is_group;
-    this.headerAvatar.replaceChildren(avatar(this.chat, "sm"));
+    this.videoButton.hidden = this.chat.is_group;
+    const photoKey = JSON.stringify([this.chat.id, this.chat.name, this.chat.avatar]);
+    if (photoKey !== this.headerPhoto) {
+      this.headerPhoto = photoKey;
+      this.headerAvatar.replaceChildren(avatar(this.chat, "sm"));
+    }
     this.title.textContent = this.chat.name;
     const typers = [...this.typers.values()].map((t) => t.name);
     if (typers.length) {
@@ -889,10 +1123,21 @@ export class Conversation {
         : "";
   }
 
-  private async loadOlder(): Promise<void> {
-    if (!this.chat || this.loading || this.exhausted) return;
-    this.loading = true;
+  /** Load the page before the oldest message. Callers share a load in flight
+   * for the same chat; one for a chat left meanwhile never blocks this one. */
+  private loadOlder(): Promise<void> {
+    if (!this.chat || this.exhausted) return Promise.resolve();
     const chat = this.chat.id;
+    if (this.loading?.chat === chat) return this.loading.done;
+    const load = { chat, done: Promise.resolve() };
+    this.loading = load;
+    load.done = this.loadPage(chat).finally(() => {
+      if (this.loading === load) this.loading = null;
+    });
+    return load.done;
+  }
+
+  private async loadPage(chat: string): Promise<void> {
     const before = this.messages[0]?.ts;
     try {
       const page = await this.actions.load(chat, before);
@@ -905,9 +1150,7 @@ export class Conversation {
       this.render();
       this.list.scrollTop = this.list.scrollHeight - fromBottom;
     } catch (e) {
-      this.actions.error(e instanceof Error ? e.message : "Couldn't load messages.");
-    } finally {
-      this.loading = false;
+      if (this.chat?.id === chat) this.actions.error(e instanceof Error ? e.message : "Couldn't load messages.");
     }
   }
 
@@ -917,6 +1160,11 @@ export class Conversation {
     const leavingEdit = this.mode?.kind === "edit";
     this.mode = mode;
     queueMicrotask(() => this.updateSendMode());
+    // Replying after an abandoned edit must not send the edited text again.
+    if (leavingEdit && mode?.kind === "reply") {
+      this.input.value = "";
+      this.autosize();
+    }
     if (!mode) {
       this.modeBar.hidden = true;
       this.modeBar.replaceChildren();
@@ -939,8 +1187,12 @@ export class Conversation {
       h(
         "button",
         {
-          class: "ghost-button",
-          attrs: { type: "button", "aria-label": mode.kind === "reply" ? "Cancel reply" : "Cancel editing" },
+          class: "ghost-button ghost-button--icon",
+          attrs: {
+            type: "button",
+            "aria-label": mode.kind === "reply" ? "Cancel reply" : "Cancel editing",
+            title: mode.kind === "reply" ? "Cancel reply (Esc)" : "Cancel editing (Esc)",
+          },
           on: { click: () => this.setMode(null) },
         },
         icon(extraIcons.close),
@@ -1015,6 +1267,8 @@ export class Conversation {
         const sent = await this.actions.send(chat, text, mode?.kind === "reply" ? mode.message.id : undefined);
         this.add([sent]);
       }
+      // Another chat may be open by now, with its own text in the field.
+      if (this.chat?.id !== chat) return;
       this.input.value = "";
       this.autosize();
       this.setMode(null);
@@ -1039,23 +1293,37 @@ export class Conversation {
     return m.from_me && m.kind === "text" && !m.revoked && now() - m.ts < EDIT_WINDOW;
   }
 
-  private menuItems(m: ChatMessage): (MenuItem | null)[] {
+  private menuItems(m: ChatMessage, anchor: HTMLElement, at?: { x: number; y: number }): (MenuItem | null)[] {
     const chat = this.chat!.id;
     const fail = (e: unknown): void => this.actions.error(e instanceof Error ? e.message : "That didn't work.");
-    if (m.revoked) {
-      return [{ label: "Delete for me", danger: true, run: () => void this.actions.remove(chat, m.id, false).catch(fail) }];
-    }
+    const deleteForMe: MenuItem = {
+      label: "Delete for me…",
+      danger: true,
+      run: () =>
+        confirmAction(
+          "Delete this message for you?",
+          "It goes from this computer and your phone. Other people keep their copy. This can't be undone.",
+          "Delete",
+          () => void this.actions.remove(chat, m.id, false).catch(fail),
+        ),
+    };
+    if (m.revoked) return [deleteForMe];
     const mine = m.reactions.find((r) => r.mine)?.emoji;
+    // The one in use again takes it back.
+    const react = (emoji: string): void => void this.actions.react(chat, m.id, mine === emoji ? "" : emoji).catch(fail);
+    const quick = [...QUICK_REACTIONS];
+    if (mine && !quick.some(([emoji]) => emoji === mine)) quick.push([mine, "your reaction"]);
     return [
       {
         label: "React",
         run: () => undefined,
-        emojis: QUICK_REACTIONS.map(([emoji, label]) => ({
+        emojis: quick.map(([emoji, label]) => ({
           emoji,
           label: mine === emoji ? `Remove ${label}` : label,
           pressed: mine === emoji,
-          run: () => void this.actions.react(chat, m.id, mine === emoji ? "" : emoji).catch(fail),
+          run: () => react(emoji),
         })),
+        more: () => openEmojiPicker(anchor, { at, chosen: mine, onPick: react }),
       },
       { label: "Reply", run: () => this.setMode({ kind: "reply", message: m }) },
       m.text
@@ -1064,23 +1332,27 @@ export class Conversation {
             run: () =>
               void navigator.clipboard
                 .writeText(m.text ?? "")
-                .then(() => this.actions.notice("Copied."))
+                .then(() => this.actions.notice("Copied"))
                 .catch(() => this.actions.error("Couldn't copy.")),
           }
         : null,
       this.canEdit(m) ? { label: "Edit", run: () => this.setMode({ kind: "edit", message: m }) } : null,
       m.kind === "text" ? { label: "Forward…", run: () => this.actions.forward(chat, m) } : null,
-      m.kind === "image" && m.media ? { label: "View", run: () => openViewer(m, this.actions.media) } : null,
+      m.kind === "image" && m.media ? { label: "View", run: () => this.view(m) } : null,
       m.media && m.kind !== "sticker" ? { label: "Open", run: () => this.actions.media.open(chat, m.id) } : null,
       m.media ? { label: "Save as…", run: () => this.actions.media.save(chat, m.id) } : null,
-      { label: "Delete for me", danger: true, run: () => void this.actions.remove(chat, m.id, false).catch(fail) },
+      deleteForMe,
       m.from_me && now() - m.ts < REVOKE_WINDOW
         ? {
-            label: "Delete for everyone",
+            label: "Delete for everyone…",
             danger: true,
-            run: () => {
-              if (window.confirm("Delete this message for everyone?")) void this.actions.remove(chat, m.id, true).catch(fail);
-            },
+            run: () =>
+              confirmAction(
+                "Delete this message for everyone?",
+                "The chat shows that a message was deleted. This can't be undone.",
+                "Delete",
+                () => void this.actions.remove(chat, m.id, true).catch(fail),
+              ),
           }
         : null,
     ];
@@ -1088,7 +1360,7 @@ export class Conversation {
 
   private openMessageMenu(id: string, anchor: HTMLElement, at?: { x: number; y: number }): void {
     const m = this.messages.find((x) => x.id === id);
-    if (m && this.chat) openMenu(anchor, this.menuItems(m), at);
+    if (m && this.chat) openMenu(anchor, this.menuItems(m, anchor, at), at);
   }
 
   private setCurrent(id: string): void {
@@ -1129,33 +1401,106 @@ export class Conversation {
 
   private render(): void {
     const focusedId = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(".bubble")?.dataset.id;
-    const nodes: HTMLElement[] = [];
+    // Reuse what didn't change: rebuilding a bubble would stop a voice note
+    // that is playing in it and drop selected text.
+    const kept = new Map<string, HTMLElement>();
+    const keep = (key: string, build: () => HTMLElement): HTMLElement => {
+      const el = this.nodes.get(key) ?? build();
+      kept.set(key, el);
+      return el;
+    };
+    const wanted: HTMLElement[] = [];
     let day = -1;
     let prev: ChatMessage | null = null;
     if (this.exhausted && this.messages.length > 0) {
-      nodes.push(h("p", { class: "conv__start muted", text: "Older messages stay on your phone." }));
+      wanted.push(keep("start", () => h("p", { class: "conv__start muted", text: "Older messages stay on your phone" })));
     }
     for (const m of this.messages) {
       const d = startOfDay(new Date(m.ts * 1000));
       if (d !== day) {
-        nodes.push(h("p", { class: "conv__day", text: dayLabel(m.ts) }));
+        const label = dayLabel(m.ts);
+        wanted.push(keep(`day ${d} ${label}`, () => h("p", { class: "conv__day", text: label })));
         day = d;
         prev = null;
       }
       const grouped = prev !== null && prev.sender === m.sender && m.ts - prev.ts < 300;
-      nodes.push(this.bubble(m, grouped));
+      const key = JSON.stringify([m, grouped, this.downloading.has(m.id), this.chat?.name]);
+      wanted.push(keep(key, () => this.bubble(m, grouped)));
       prev = m;
     }
     if (this.messages.length === 0) {
-      nodes.push(h("p", { class: "conv__start muted", text: "No messages here yet. Say hello." }));
+      wanted.push(keep("empty", () => h("p", { class: "conv__start muted", text: "No messages here yet. Write the first one below." })));
     }
     // The typing bubble always sits after the newest message.
-    if (this.typers.size > 0 && this.typingBubble.classList.contains("typing-bubble--shown")) nodes.push(this.typingBubble);
-    this.list.replaceChildren(...nodes);
+    if (this.typers.size > 0 && this.typingBubble.classList.contains("typing-bubble--shown")) wanted.push(this.typingBubble);
+    this.nodes = kept;
+
+    place(this.list, wanted);
+    this.glide.adopt();
+
     const last = this.messages[this.messages.length - 1];
-    const keep = this.current && this.messages.some((m) => m.id === this.current) ? this.current : last?.id;
-    if (keep) this.setCurrent(keep);
-    if (focusedId) this.list.querySelector<HTMLElement>(`[data-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+    const current = this.current && this.messages.some((m) => m.id === this.current) ? this.current : last?.id;
+    if (current) this.setCurrent(current);
+    if (focusedId && !this.list.contains(document.activeElement)) {
+      this.list.querySelector<HTMLElement>(`[data-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  /** The attachment, kept across re-renders of its bubble (status, reactions). */
+  private attachment(m: ChatMessage): HTMLElement | null {
+    if (!m.media || m.revoked) return null;
+    const busy = this.downloading.has(m.id);
+    const key = JSON.stringify([m.id, m.kind, m.media, m.text, busy]);
+    const known = this.attachments.get(key);
+    if (known) return known;
+    const el = mediaBlock(m, busy, {
+      ...this.actions.media,
+      view: (photo) => this.view(photo),
+      download: async (c, id) => {
+        if (this.downloading.has(id)) return;
+        this.downloading.add(id);
+        this.render();
+        try {
+          await this.actions.media.download(c, id);
+        } finally {
+          this.downloading.delete(id);
+          this.render();
+        }
+      },
+    });
+    if (el) this.attachments.set(key, el);
+    return el;
+  }
+
+  /** Put text in at the caret, as if typed: undo works, and drafts notice. */
+  private insert(text: string): void {
+    const active = document.activeElement as HTMLElement | null;
+    this.input.focus({ preventScroll: true });
+    if (!document.execCommand("insertText", false, text)) {
+      this.input.setRangeText(text, this.input.selectionStart, this.input.selectionEnd, "end");
+      this.input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (active && active !== this.input) active.focus({ preventScroll: true });
+  }
+
+  /** A photo on its own; the arrows go through the others loaded here. */
+  private view(m: ChatMessage): void {
+    openViewer(m, {
+      photos: this.messages.filter((x) => x.kind === "image" && x.media && !x.revoked),
+      caption: (x) => ({
+        who: x.from_me ? "You" : x.sender_name || this.chat?.name || "",
+        when: `${dayLabel(x.ts)}, ${timeFmt.format(new Date(x.ts * 1000))}`,
+      }),
+      source: (x) => {
+        const el = this.list.querySelector<HTMLElement>(`[data-id="${CSS.escape(x.id)}"] .media--image`);
+        if (!el) return undefined;
+        const a = el.getBoundingClientRect();
+        const b = this.list.getBoundingClientRect();
+        return a.bottom > b.top && a.top < b.bottom ? el : undefined;
+      },
+      save: (x) => this.actions.media.save(x.chat, x.id),
+      open: (x) => this.actions.media.open(x.chat, x.id),
+    });
   }
 
   private quoteBlock(m: ChatMessage): HTMLElement | null {
@@ -1182,19 +1527,7 @@ export class Conversation {
   private bubble(m: ChatMessage, grouped: boolean): HTMLElement {
     const chat = this.chat!.id;
     const body = h("div", { class: "bubble__body" });
-    const media = mediaBlock(m, this.downloading.has(m.id), {
-      ...this.actions.media,
-      download: async (c, id) => {
-        this.downloading.add(id);
-        this.render();
-        try {
-          await this.actions.media.download(c, id);
-        } finally {
-          this.downloading.delete(id);
-          this.render();
-        }
-      },
-    });
+    const media = this.attachment(m);
     if (m.revoked) {
       body.append(h("span", { class: "bubble__deleted", text: m.from_me ? "You deleted this message" : "This message was deleted" }));
     } else {
@@ -1203,24 +1536,29 @@ export class Conversation {
       if (media) body.append(media);
       // A document's text is its file name, already on the card.
       const caption = m.kind === "document" && m.text === m.media?.file_name ? null : m.text;
-      if (caption) body.append(h("span", { class: "bubble__text", text: caption }));
+      if (caption) body.append(h("span", { class: "bubble__text" }, ...linked(caption)));
     }
     const meta = h("span", { class: "bubble__meta" });
     if (m.edited && !m.revoked) meta.append(h("span", { text: "Edited" }));
+    if (m.edited && !m.revoked) meta.append(" · ");
     meta.append(h("time", { text: timeFmt.format(new Date(m.ts * 1000)) }));
     if (m.from_me && m.status !== "none" && !m.revoked) {
       const mark = icon(statusIcons[m.status], statusLabel[m.status]);
       mark.classList.add("tick", `tick--${m.status}`);
       meta.append(mark);
     }
+    // Up to three emoji alone are shown large, and without a bubble unless it
+    // has to hold the message they answer.
+    const emoji = m.kind === "text" && !m.revoked ? onlyEmoji(m.text ?? "") : 0;
     const showName = !m.from_me && !grouped && this.chat?.is_group;
+    const had = this.reacted.get(m.id);
     const reactions = m.reactions.length
       ? h(
           "div",
           { class: "reactions" },
           ...m.reactions.map((r) =>
             h("button", {
-              class: `reaction${r.mine ? " reaction--mine" : ""}`,
+              class: `reaction${r.mine ? " reaction--mine" : ""}${had && !had.has(r.emoji) ? " reaction--new" : ""}`,
               text: r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji,
               attrs: {
                 type: "button",
@@ -1241,6 +1579,8 @@ export class Conversation {
         )
       : null;
 
+    this.reacted.set(m.id, new Set(m.reactions.map((r) => r.emoji)));
+
     const quick = m.revoked
       ? null
       : h(
@@ -1254,7 +1594,8 @@ export class Conversation {
               on: {
                 click: (e) => {
                   e.stopPropagation();
-                  openMenu(e.currentTarget as HTMLElement, [this.menuItems(m)[0]!]);
+                  const anchor = e.currentTarget as HTMLElement;
+                  openMenu(anchor, [this.menuItems(m, anchor)[0]!]);
                 },
               },
             },
@@ -1290,11 +1631,16 @@ export class Conversation {
           ),
         );
 
+    // Sent and delivered ticks rebuild a bubble that is still easing in; the
+    // new one takes over where the old one was.
+    const age = performance.now() - (this.born.get(m.id) ?? -Infinity);
+    const easing = age < 500;
+    if (!easing) this.born.delete(m.id);
     const who = m.from_me ? "You" : m.sender_name || this.chat?.name || "";
     const el = h(
       "div",
       {
-        class: `bubble ${m.from_me ? "bubble--out" : "bubble--in"}${grouped ? " bubble--grouped" : ""}${m.revoked ? " bubble--revoked" : ""}${reactions ? " bubble--reacted" : ""}${media ? ` bubble--media bubble--${m.kind}` : ""}`,
+        class: `bubble ${m.from_me ? "bubble--out" : "bubble--in"}${grouped ? " bubble--grouped" : ""}${m.revoked ? " bubble--revoked" : ""}${reactions ? " bubble--reacted" : ""}${media ? ` bubble--media bubble--${m.kind}` : ""}${emoji ? ` bubble--emoji${emoji === 1 ? " bubble--emoji-one" : ""}${m.quote ? "" : " bubble--bare"}` : ""}${easing ? " bubble--new" : ""}`,
         attrs: {
           tabindex: "-1",
           "data-id": m.id,
@@ -1311,12 +1657,13 @@ export class Conversation {
         },
       },
       quick,
-      showName ? h("p", { class: "bubble__sender", text: m.sender_name || `+${m.sender.split("@")[0]}` }) : null,
+      showName ? h("p", { class: `bubble__sender ${tag(m.sender)}`, text: m.sender_name || `+${m.sender.split("@")[0]}` }) : null,
       this.quoteBlock(m),
       body,
       meta,
       reactions,
     );
+    if (easing) el.style.animationDelay = `${-Math.round(age)}ms`;
     return el;
   }
 }

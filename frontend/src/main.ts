@@ -2,23 +2,34 @@ import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/shell.css";
 import "./styles/chat.css";
+import "./styles/call.css";
 
 import { api, BridgeError, installBridge, on } from "./ipc/client";
-import type { AppInfo, AudioDevices, CallRecord, ChatMessage, ChatSummary, MediaCache, SessionState, Settings, SettingsPatch } from "./ipc/generated";
+import type { AppInfo, AudioDevices, CallRecord, ChatMessage, ChatSummary, MediaCache, SessionState, Settings, SettingsPatch, UpdateInfo } from "./ipc/generated";
+import { aboutView } from "./ui/about";
 import { CallView, callsView } from "./ui/call";
 import { ChatList, Conversation, isMuted } from "./ui/chats";
 import { h } from "./ui/dom";
-import { openMenu } from "./ui/menu";
+import { appIcon } from "./ui/logo";
+import { confirmAction, openMenu } from "./ui/menu";
+import { carryControls, enter } from "./ui/motion";
 import { pickChats, pickContact } from "./ui/pickers";
 import { gateLocal, gateView, type GateActions } from "./ui/gate";
 import { settingsView } from "./ui/settings";
 import { sidebar as buildSidebar } from "./ui/sidebar";
+import { applyAccent, applyTheme } from "./ui/theme";
+import { updateBanner, type UpdateActions } from "./ui/update";
 
 installBridge();
 
-type Route = "home" | "settings" | "calls";
+// Until the shell sends the real theme. In the app the window paints the wash.
+applyTheme(window.matchMedia("(prefers-color-scheme: dark)").matches, false);
+document.documentElement.classList.toggle("native", location.protocol === "courier-app:");
 
-const routeFromHash = (): Route => (location.hash === "#settings" ? "settings" : location.hash === "#calls" ? "calls" : "home");
+type Route = "home" | "settings" | "calls" | "about";
+
+const routeFromHash = (): Route =>
+  (["settings", "calls", "about"] as const).find((route) => location.hash === `#${route}`) ?? "home";
 
 const state: {
   route: Route;
@@ -30,6 +41,7 @@ const state: {
   cache: MediaCache | null;
   devices: AudioDevices | null;
   calls: CallRecord[];
+  update: UpdateInfo | null;
 } = {
   route: routeFromHash(),
   settings: null,
@@ -40,6 +52,7 @@ const state: {
   cache: null,
   devices: null,
   calls: [],
+  update: null,
 };
 
 async function refreshCalls(): Promise<void> {
@@ -103,11 +116,13 @@ const conversation = new Conversation({
     error: (m) => showError(m),
   },
   pick: () => api.mediaPick(),
+  paste: () => api.mediaPaste(),
   discard: (tokens) => void api.mediaDiscard(tokens).catch(() => undefined),
   sendMedia: (chat, token, caption, asDocument) => api.mediaSend(chat, token, caption, asDocument),
   voiceStart: (chat) => api.voiceStart(chat),
   voiceStop: (cancel) => api.voiceStop(cancel),
-  call: (chat) => startCall(chat),
+  call: (chat, video) => startCall(chat, video),
+  back: () => closeChat(),
 });
 
 const callFail = (e: unknown): void => showError(message(e, "The call didn't work."));
@@ -117,17 +132,19 @@ const callView = new CallView(
     decline: () => void api.callDecline().catch(callFail),
     hangup: () => void api.callHangup().catch(callFail),
     mute: (muted) => void api.callMute(muted).catch(callFail),
+    video: (source) => void api.callVideo(source).catch((e: unknown) => showError(message(e, "Video didn't start."))),
+    videoAnswer: (accept) => void api.callVideoAnswer(accept).catch((e: unknown) => showError(message(e, "Video didn't start."))),
   },
   () => render(),
 );
 
-function startCall(chat: string): void {
+function startCall(chat: string, video = false): void {
   if (callView.active) {
     showError("Finish the current call first.");
     return;
   }
   api
-    .callStart(chat)
+    .callStart(chat, video)
     .then((info) => callView.update(info))
     .catch(callFail);
 }
@@ -141,13 +158,14 @@ const side = buildSidebar({
 
 const root = document.getElementById("root")!;
 const main = h("main", { class: "main", attrs: { tabindex: "-1" } });
-const toast = h("div", { class: "toast", attrs: { role: "status", "aria-live": "polite" } });
+const toast = h("div", { class: "toast", attrs: { role: "status", "aria-live": "polite", popover: "manual" } });
 const shellEl = h("div", { class: "shell" }, side.el, main);
 root.append(shellEl, toast);
 
 // The hash is the route, so the shell can open a view (Ctrl+, opens #settings)
 // without a dedicated IPC message.
 function navigate(route: Route): void {
+  callView.collapse();
   const hash = route === "home" ? "" : `#${route}`;
   if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname);
   state.route = route;
@@ -168,10 +186,16 @@ let toastTimer: number | undefined;
 
 function showError(text: string): void {
   toast.textContent = text;
-  toast.classList.add("toast--visible");
+  // Shown anew each time, so it lands above a dialog opened since.
+  if (toast.matches(":popover-open")) toast.hidePopover();
+  toast.showPopover();
+  requestAnimationFrame(() => toast.classList.add("toast--visible"));
   // A second message restarts the timer instead of inheriting the first one's.
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toast.classList.remove("toast--visible"), 4000);
+  toastTimer = window.setTimeout(() => {
+    toast.classList.remove("toast--visible");
+    toastTimer = window.setTimeout(() => toast.hidePopover(), 250);
+  }, 4000);
 }
 
 async function applyPatch(patch: SettingsPatch): Promise<void> {
@@ -204,14 +228,46 @@ const gateActions: GateActions = {
 };
 
 function unlink(): void {
-  if (!window.confirm("Unlink this computer?\n\nCourier is removed from your phone's linked devices and its local chats are deleted. Your phone keeps everything.")) {
-    return;
-  }
-  api
-    .logout()
-    .then(() => navigate("home"))
-    .catch((e: unknown) => showError(message(e, "Couldn't unlink.")));
+  confirmAction(
+    "Unlink this computer?",
+    "Courier leaves your phone's linked devices and deletes the chats saved here. Your phone keeps everything.",
+    "Unlink",
+    () =>
+      void api
+        .logout()
+        .then(() => navigate("home"))
+        .catch((e: unknown) => showError(message(e, "Couldn't unlink."))),
+  );
 }
+
+// ---- Updates ---------------------------------------------------------------------------
+
+/** The version the user put off; it stays in Settings, without the banner. */
+let putOff: string | undefined;
+
+const updateActions: UpdateActions = {
+  check: () => void api.updateCheck().catch((e: unknown) => showError(message(e, "Couldn't check for updates."))),
+  install: () => {
+    putOff = undefined;
+    void api.updateInstall().catch((e: unknown) => showError(message(e, "Couldn't update.")));
+  },
+  restart: () => {
+    if (callView.active) {
+      showError("Finish the call first, then restart.");
+      return;
+    }
+    const go = (): void => void api.updateRestart().catch((e: unknown) => showError(message(e, "Couldn't restart.")));
+    const s = state.session;
+    if (s && "storage" in s && s.storage === "ephemeral" && s.state !== "pairing") {
+      confirmAction("Restart Courier?", "This session isn't saved, so you will have to link your phone again.", "Restart", go);
+    } else go();
+  },
+  open: (url) => void api.openLink(url).catch((e: unknown) => showError(message(e, "Couldn't open that link."))),
+  later: () => {
+    putOff = state.update?.version;
+    render();
+  },
+};
 
 // ---- Chats -----------------------------------------------------------------------------
 
@@ -241,12 +297,22 @@ function selectChat(id: string, focusComposer = true): void {
   if (state.selected && state.selected !== id) conversation.close();
   state.selected = id;
   chatList.select(id);
+  callView.collapse();
   if (state.route !== "home") navigate("home");
   else render();
   void conversation.open(chat).then(() => {
     if (focusComposer) conversation.focusComposer();
   });
   markReadIfVisible();
+}
+
+/** Leave the open chat; the keyboard returns to its row. */
+function closeChat(): void {
+  conversation.close();
+  state.selected = null;
+  chatList.select(null);
+  render();
+  chatList.el.querySelector<HTMLElement>(".chatrow[tabindex='0']")?.focus();
 }
 
 async function runSearch(query: string): Promise<void> {
@@ -289,7 +355,7 @@ function forwardMessage(chat: string, m: ChatMessage): void {
   pickChats(targets, 5, (ids) => {
     api
       .forward(chat, m.id, ids)
-      .then(() => showError(ids.length > 1 ? `Forwarded to ${ids.length} chats.` : "Forwarded."))
+      .then(() => showError(ids.length > 1 ? `Forwarded to ${ids.length} chats` : "Forwarded"))
       .catch((e: unknown) => showError(message(e, "Couldn't forward.")));
   });
 }
@@ -297,7 +363,7 @@ function forwardMessage(chat: string, m: ChatMessage): void {
 const MUTE_CHOICES: [string, number][] = [
   ["Mute for 8 hours", 8 * 3600],
   ["Mute for 1 week", 7 * 24 * 3600],
-  ["Mute until unmuted", -1],
+  ["Mute always", -1],
 ];
 
 function chatMenu(chat: ChatSummary, anchor: HTMLElement, at?: { x: number; y: number }): void {
@@ -316,13 +382,13 @@ function chatMenu(chat: ChatSummary, anchor: HTMLElement, at?: { x: number; y: n
             run: () => void api.markRead(chat.id).catch((e: unknown) => showError(message(e, "Couldn't mark as read."))),
           }
         : null,
-      { label: chat.pinned ? "Unpin" : "Pin to top", run: () => update({ pinned: !chat.pinned }, chat.pinned ? "Unpinned." : "Pinned.") },
+      { label: chat.pinned ? "Unpin" : "Pin to top", run: () => update({ pinned: !chat.pinned }, chat.pinned ? "Unpinned" : "Pinned") },
       ...(isMuted(chat)
-        ? [{ label: "Unmute", run: () => update({ mute_for: 0 }, "Unmuted.") }]
-        : MUTE_CHOICES.map(([label, secs]) => ({ label, run: () => update({ mute_for: secs }, "Muted.") }))),
+        ? [{ label: "Unmute", run: () => update({ mute_for: 0 }, "Unmuted") }]
+        : MUTE_CHOICES.map(([label, secs]) => ({ label, run: () => update({ mute_for: secs }, "Muted") }))),
       {
         label: chat.archived ? "Unarchive" : "Archive",
-        run: () => update({ archived: !chat.archived }, chat.archived ? "Unarchived." : "Archived."),
+        run: () => update({ archived: !chat.archived }, chat.archived ? "Unarchived" : "Archived"),
       },
     ],
     at,
@@ -372,10 +438,20 @@ function restore({ key, values }: ReturnType<typeof snapshot>): void {
   target?.focus();
 }
 
-/** Replace main's content only when it differs, so persistent views keep their scroll. */
+/** Where the chat was scrolled to when another view took its place. */
+let chatScroll = Infinity;
+
+/** Show these views in main, touching only what differs: a view that stays put
+ * keeps its scroll position and any audio playing in it. */
 function setMain(...nodes: HTMLElement[]): void {
-  const same = nodes.length === main.children.length && nodes.every((n, i) => main.children[i] === n);
-  if (!same) main.replaceChildren(...nodes);
+  const was = conversation.el.isConnected;
+  if (was) chatScroll = conversation.scroll;
+  for (const el of [...main.children]) if (!nodes.includes(el as HTMLElement)) el.remove();
+  nodes.forEach((node, i) => {
+    const at = main.children[i] ?? null;
+    if (at !== node) main.insertBefore(node, at);
+  });
+  if (!was && conversation.el.isConnected) conversation.scroll = chatScroll;
 }
 
 function banner(): HTMLElement | null {
@@ -402,10 +478,51 @@ function banner(): HTMLElement | null {
 }
 
 let bannerEl: HTMLElement | null = null;
+let updateEl: HTMLElement | null = null;
+let updateShown: UpdateInfo | null = null;
+
+/** The view main showed last; a different one starts at its top. */
+let lastView = "";
+
+/** How far into the app a view is. Going deeper comes in from the right,
+ * going back from the left, and a change on the same level fades. */
+const depth = (view: string): number => ({ home: 1, chat: 2, settings: 2, calls: 2, about: 3 })[view] ?? 0;
 
 function render(): void {
+  const view = callView.expanded
+    ? "call"
+    : chatsReady()
+      ? state.route === "home" && state.selected
+        ? "chat"
+        : state.route
+      : (state.session?.state ?? "");
+  if (view === lastView) {
+    const top = main.scrollTop;
+    const carry = carryControls(main);
+    paint();
+    main.scrollTop = top;
+    carry();
+    return;
+  }
+  const last = lastView;
+  const listHidden = !side.el.checkVisibility();
+  lastView = view;
+  paint();
+  main.scrollTop = 0;
+  const content = main.lastElementChild;
+  if (content instanceof HTMLElement) {
+    if (view === "call") enter(content, { scale: 0.97 });
+    else enter(content, { x: last && last !== "call" ? Math.sign(depth(view) - depth(last)) * 18 : 0 });
+  }
+  if (last && listHidden && side.el.checkVisibility()) enter(side.el, { x: -18 });
+}
+
+function paint(): void {
   const saved = snapshot();
   conversation.setCallAvailable(canSend() && !callView.active);
+  // During a video call the shell paints the picture under the page; this
+  // class leaves the call screen unpainted so it shows through.
+  document.documentElement.classList.toggle("stage", callView.stage);
   // A call takes the main pane until collapsed; then a bar sits on top.
   if (callView.expanded) {
     shellEl.classList.add("shell--chat-open");
@@ -413,13 +530,25 @@ function render(): void {
     return;
   }
   side.setReady(chatsReady());
+  side.setRoute(state.route);
+  shellEl.classList.toggle("shell--ready", chatsReady());
   const home = state.route === "home" && chatsReady();
   shellEl.classList.toggle("shell--chats", home);
   shellEl.classList.toggle("shell--chat-open", home && state.selected !== null);
 
   const bar = callView.showBar ? [callView.bar] : [];
+  // Settings has its own row for this.
+  const update = state.route === "settings" || state.update?.version === putOff ? null : state.update;
+  if (update !== updateShown) {
+    const next = updateBanner(update, updateActions);
+    // It drops in once; progress after that only changes its words.
+    if (updateEl && next) next.classList.add("banner--still");
+    updateEl = next;
+    updateShown = update;
+  }
+  if (updateEl) bar.push(updateEl);
   if (state.route === "calls") {
-    main.replaceChildren(
+    setMain(
       ...bar,
       callsView(state.calls, canSend() && !callView.active, (peer) => startCall(peer), () => navigate("home")),
     );
@@ -427,8 +556,17 @@ function render(): void {
     return;
   }
 
+  if (state.route === "about") {
+    setMain(
+      ...bar,
+      aboutView({ info: state.info, onBack: () => navigate("settings"), notice: showError }),
+    );
+    restore(saved);
+    return;
+  }
+
   if (state.route === "settings" && state.settings) {
-    main.replaceChildren(
+    setMain(
       ...bar,
       settingsView({
         settings: state.settings,
@@ -437,6 +575,7 @@ function render(): void {
         onChange: (patch) => void applyPatch(patch),
         onBack: () => navigate("home"),
         onUnlink: unlink,
+        onAbout: () => navigate("about"),
         devices: state.devices,
         onSelectAudio: (input, output) => {
           api
@@ -447,12 +586,14 @@ function render(): void {
             })
             .catch((e: unknown) => showError(message(e, "Couldn't change the device.")));
         },
+        update: state.update,
+        updateActions,
         cache: state.cache,
         onClearCache: () => {
           api
             .clearCache()
             .then(() => refreshCache())
-            .then(() => showError("Media cache cleared."))
+            .then(() => showError("Downloaded media cleared"))
             .catch((e: unknown) => showError(message(e, "Couldn't clear the cache.")));
         },
       }),
@@ -463,7 +604,7 @@ function render(): void {
 
   const gate = state.session ? gateView(state.session, gateActions) : null;
   if (gate || !state.session) {
-    main.replaceChildren(gate ?? h("div", { class: "gate" }));
+    setMain(...bar, gate ?? h("div", { class: "gate" }));
     restore(saved);
     return;
   }
@@ -479,15 +620,16 @@ function render(): void {
 const chatPlaceholder = h(
   "section",
   { class: "placeholder" },
-  h("p", { class: "placeholder__title", text: "Pick a chat" }),
-  h("p", { class: "muted", text: "Choose a conversation on the left to read and reply." }),
+  appIcon("placeholder__icon"),
+  h("p", { class: "placeholder__title", text: "Pick a chat to read it" }),
+  h("p", { class: "muted", text: "Or press Ctrl+N to write to someone new." }),
 );
 
 // ---- Events --------------------------------------------------------------------------------
 
-on("theme.changed", ({ dark, high_contrast }) => {
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  document.documentElement.toggleAttribute("data-high-contrast", high_contrast);
+on("theme.changed", ({ dark, high_contrast, accent }) => {
+  applyTheme(dark, high_contrast);
+  applyAccent(accent);
 });
 
 on("settings.changed", (settings) => {
@@ -552,8 +694,14 @@ on("chat.open", ({ chat }) => {
   if (chatList.get(chat)) selectChat(chat);
 });
 
+on("media.dragging", ({ over }) => {
+  conversation.dropCue(over && state.route === "home" && Boolean(state.selected) && chatsReady());
+});
+
 on("media.dropped", ({ files }) => {
-  if (state.route === "home" && state.selected && chatsReady()) {
+  if (!files.length) {
+    showError("That can't be attached from here. Save it first, then drop the file.");
+  } else if (state.route === "home" && state.selected && chatsReady()) {
     conversation.addFiles(files);
   } else {
     void api.mediaDiscard(files.map((f) => f.token)).catch(() => undefined);
@@ -567,6 +715,11 @@ on("call.changed", ({ call }) => {
 
 on("calls.updated", () => {
   if (state.route === "calls") void refreshCalls();
+});
+
+on("update.changed", (info) => {
+  state.update = info;
+  render();
 });
 
 on("voice.state", ({ recording, seconds, level }) => {
@@ -591,7 +744,7 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (document.querySelector("dialog[open], .menu")) return;
+  if (document.querySelector("dialog[open], .menu:not(.menu--leaving)")) return;
   const ctrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
   if (ctrl && e.key === "n" && chatsReady()) {
     e.preventDefault();
@@ -601,6 +754,8 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && (e.key === "k" || e.key === "f") && chatsReady()) {
     e.preventDefault();
     if (state.route !== "home") navigate("home");
+    // Narrow windows hide the list, and its search, behind the open chat.
+    if (state.selected && !side.el.checkVisibility()) closeChat();
     side.focusSearch();
     return;
   }
@@ -608,21 +763,24 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && state.route === "home" && state.selected && !e.defaultPrevented) {
     const target = e.target as HTMLElement;
     if (target.closest("input[type=search]")) return;
-    conversation.close();
-    state.selected = null;
-    chatList.select(null);
-    render();
-    chatList.el.querySelector<HTMLElement>(".chatrow[tabindex='0']")?.focus();
+    closeChat();
   }
 });
 
 async function boot(): Promise<void> {
   render();
   try {
-    [state.settings, state.info, state.session] = await Promise.all([api.settings(), api.appInfo(), api.session()]);
+    [state.settings, state.info, state.update, state.session] = await Promise.all([
+      api.settings(),
+      api.appInfo(),
+      api.update(),
+      api.session(),
+    ]);
   } catch (e) {
     showError(message(e, "Couldn't reach Courier's core."));
   }
+  // A reload while a phone code is up shows that code again.
+  gateLocal.phoneMode = state.session?.state === "pairing" && !!state.session.phone_code;
   if (chatsReady()) await loadChats();
   // A reload mid-call picks the call back up.
   api

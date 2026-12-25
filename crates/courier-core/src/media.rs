@@ -6,13 +6,16 @@
 
 use courier_ipc::{ChatMessage, MediaCache, MessageKind, MessageStatus};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use whatsapp_rust::{
-    Client, Jid, UploadOptions,
-    download::DownloadParams,
+    Client, Jid, MediaRetryResult, MediaReuploadRequest, TokioRuntime, UploadOptions,
+    download::{DownloadParams, MediaDownloader, MediaRoute},
+    error::ErrorChainExt,
+    mediaconn::MediaConn,
     wacore::download::MediaType,
     waproto::{buffa::MessageField, whatsapp as wa},
 };
@@ -51,6 +54,190 @@ pub fn effective_kind(kind: MessageKind, mime: &str, len: u64, voice: bool) -> M
     }
 }
 
+/// Requests to the phone for expired attachments that may run at once.
+/// Scrolling through old photos would otherwise send a burst of them.
+const MAX_REUPLOADS: usize = 4;
+
+/// Asking the phone to upload expired attachments again.
+#[derive(Clone)]
+pub(crate) struct Reuploads {
+    slots: Arc<tokio::sync::Semaphore>,
+    /// Attachments the phone no longer has; not asked for again until restart.
+    gone: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Default for Reuploads {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_REUPLOADS)),
+            gone: Arc::default(),
+        }
+    }
+}
+
+impl Reuploads {
+    fn is_gone(&self, key: &str) -> bool {
+        self.gone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    fn set_gone(&self, key: String) {
+        self.gone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+}
+
+/// WhatsApp's servers refuse links that have expired with one of these.
+fn link_expired(status: Option<u16>) -> bool {
+    matches!(status, Some(401 | 403 | 404 | 410))
+}
+
+/// Downloads that may run at once.
+const MAX_DOWNLOADS: usize = 6;
+/// Pauses between tries when WhatsApp says there were too many requests.
+const RATE_LIMIT_PAUSES: [u64; 4] = [2, 5, 10, 20];
+/// After those, how long to leave WhatsApp alone.
+const RATE_LIMIT_REST: Duration = Duration::from_secs(60);
+/// An access token younger than this is not why a link was refused.
+const TOKEN_FRESH: Duration = Duration::from_secs(60);
+
+const RATE_LIMITED: &str =
+    "WhatsApp is limiting downloads at the moment. Wait a minute, then try again.";
+
+/// Downloads share one answer to "which servers, and with which token". The
+/// library asks once per download that finds none, and again for every expired
+/// link: a chat full of photos was a burst that WhatsApp refused with 429.
+#[derive(Clone)]
+pub(crate) struct Downloads {
+    slots: Arc<tokio::sync::Semaphore>,
+    /// Held while asking; what it guards is when asking is allowed again.
+    resting: Arc<tokio::sync::Mutex<Option<Instant>>>,
+}
+
+impl Default for Downloads {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
+            resting: Arc::default(),
+        }
+    }
+}
+
+impl Downloads {
+    /// The servers to use, asked for by one caller while the others wait.
+    async fn servers(&self, client: &Client, force: bool) -> Result<MediaConn, CoreError> {
+        self.ask(
+            || client.refresh_media_conn(force),
+            |e| e.server_rejection().map(|r| (r.code, r.backoff)),
+        )
+        .await
+    }
+
+    async fn ask<T, E, F, Fut>(
+        &self,
+        mut request: F,
+        rejection: impl Fn(&E) -> Option<(u16, Option<u32>)>,
+    ) -> Result<T, CoreError>
+    where
+        E: std::fmt::Display,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let mut resting = self.resting.lock().await;
+        if resting.is_some_and(|until| Instant::now() < until) {
+            return Err(CoreError::Failed(RATE_LIMITED.into()));
+        }
+        let mut pauses = RATE_LIMIT_PAUSES.iter();
+        loop {
+            let error = match request().await {
+                Ok(answer) => return Ok(answer),
+                Err(e) => e,
+            };
+            let Some((429, backoff)) = rejection(&error) else {
+                tracing::warn!(%error, "media servers unavailable");
+                return Err(CoreError::Failed(DOWNLOAD_FAILED.into()));
+            };
+            let Some(pause) = pauses.next() else {
+                tracing::warn!("still too many media requests; resting");
+                *resting = Some(Instant::now() + RATE_LIMIT_REST);
+                return Err(CoreError::Failed(RATE_LIMITED.into()));
+            };
+            let pause = (*pause).max(u64::from(backoff.unwrap_or(0)).min(60));
+            tracing::info!(pause, "too many media requests; waiting");
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
+    }
+
+    /// Fetch and decrypt into `open()`. The error's HTTP status tells an
+    /// expired link from a failed connection.
+    async fn fetch(
+        &self,
+        client: &Client,
+        params: &DownloadParams,
+        open: impl Fn() -> std::io::Result<std::fs::File>,
+    ) -> Result<(), FetchError> {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|e| FetchError::Other(internal(e)))?;
+        let mut conn = self
+            .servers(client, false)
+            .await
+            .map_err(FetchError::Other)?;
+        loop {
+            let file = open().map_err(|e| FetchError::Other(internal(e)))?;
+            let error = match MediaDownloader::new(
+                client.http_client.clone(),
+                Arc::new(TokioRuntime),
+                MediaRoute::from(&conn),
+            )
+            .download_to_writer(params, file)
+            .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            };
+            let status = error.http_status();
+            // Perhaps only the token is old. Another download may have
+            // renewed it already.
+            if matches!(status, Some(401 | 403)) && conn.fetched_at.elapsed() > TOKEN_FRESH {
+                let known = self
+                    .servers(client, false)
+                    .await
+                    .map_err(FetchError::Other)?;
+                conn = if known.fetched_at.elapsed() > TOKEN_FRESH {
+                    self.servers(client, true)
+                        .await
+                        .map_err(FetchError::Other)?
+                } else {
+                    known
+                };
+                continue;
+            }
+            if link_expired(status) {
+                return Err(FetchError::Expired);
+            }
+            tracing::warn!(status, "media download failed");
+            tracing::debug!(%error, "media download failed");
+            return Err(FetchError::Other(CoreError::Failed(DOWNLOAD_FAILED.into())));
+        }
+    }
+}
+
+const DOWNLOAD_FAILED: &str =
+    "The attachment couldn't be downloaded. Check the connection and try again.";
+
+enum FetchError {
+    /// The link is no longer valid; the phone can upload the file again.
+    Expired,
+    Other(CoreError),
+}
+
 /// One lock per attachment, so two views of one image download it once.
 #[derive(Clone, Default)]
 pub(crate) struct Locks(Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>);
@@ -70,6 +257,8 @@ pub(crate) struct MediaCtx {
     pub events: async_channel::Sender<CoreEvent>,
     pub dir: PathBuf,
     pub locks: Locks,
+    pub reuploads: Reuploads,
+    pub downloads: Downloads,
 }
 
 /// What the shell hands over to send a file. The shell has read the file's
@@ -140,6 +329,75 @@ impl MediaCtx {
             self.emit(CoreEvent::MessagesUpdated(vec![m]));
         }
     }
+
+    /// Ask the phone to upload an expired attachment again. Returns where the
+    /// new copy is, and stores it for later downloads.
+    async fn reupload(
+        &self,
+        client: &Client,
+        chat: &str,
+        id: &str,
+        key: &[u8],
+    ) -> Result<String, CoreError> {
+        let gone = || {
+            CoreError::Failed("This attachment has expired and is no longer on the phone.".into())
+        };
+        let token = format!("{chat}\u{0}{id}");
+        if self.reuploads.is_gone(&token) {
+            return Err(gone());
+        }
+        let message = self
+            .store
+            .message(chat, id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| CoreError::Invalid("That message is no longer here.".into()))?;
+        let chat_jid: Jid = chat.parse().map_err(internal)?;
+        let participant = if !chat.ends_with("@g.us") {
+            None
+        } else if message.from_me {
+            client.pn().map(|jid| jid.to_non_ad())
+        } else {
+            Some(message.sender.parse::<Jid>().map_err(internal)?)
+        };
+        let _slot = self.reuploads.slots.acquire().await.map_err(internal)?;
+        let result = client
+            .media_reupload()
+            .request(&MediaReuploadRequest {
+                msg_id: id,
+                chat_jid: &chat_jid,
+                media_key: key,
+                is_from_me: message.from_me,
+                participant: participant.as_ref(),
+            })
+            .await;
+        match result {
+            Ok(MediaRetryResult::Success { direct_path }) => {
+                self.store
+                    .set_media_path(chat, id, &direct_path)
+                    .await
+                    .map_err(internal)?;
+                Ok(direct_path)
+            }
+            Ok(MediaRetryResult::NotFound) => {
+                tracing::info!(chat = %Redacted(chat), "expired media is no longer on the phone");
+                self.reuploads.set_gone(token);
+                Err(gone())
+            }
+            Ok(other) => {
+                tracing::warn!(result = ?other, chat = %Redacted(chat), "media re-upload refused");
+                Err(CoreError::Failed(
+                    "The phone couldn't send this attachment again.".into(),
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, chat = %Redacted(chat), "media re-upload failed");
+                Err(CoreError::Failed(
+                    "This attachment has expired, and the phone didn't answer. Check that the phone is online, then try again.".into(),
+                ))
+            }
+        }
+    }
 }
 
 /// The attachment's preview image, if the message carried one.
@@ -197,8 +455,7 @@ pub(crate) async fn file(ctx: MediaCtx, chat: String, id: String) -> Result<Medi
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(&tmp).map_err(internal)?;
-    let params = DownloadParams {
+    let mut params = DownloadParams {
         direct_path,
         media_key: Some(key),
         file_sha256: sha,
@@ -206,12 +463,23 @@ pub(crate) async fn file(ctx: MediaCtx, chat: String, id: String) -> Result<Medi
         file_length: row.size.unwrap_or(0),
         media_type: media_type(&row.media_type),
     };
-    if let Err(e) = client.download_to_writer(&params, file).await {
+    let open = || options.open(&tmp);
+    let mut result = ctx.downloads.fetch(&client, &params, open).await;
+    if let (Err(FetchError::Expired), Some(key)) = (&result, params.media_key.clone()) {
+        result = match ctx.reupload(&client, &chat, &id, &key).await {
+            Ok(direct_path) => {
+                params.direct_path = direct_path;
+                ctx.downloads.fetch(&client, &params, open).await
+            }
+            Err(e) => Err(FetchError::Other(e)),
+        };
+    }
+    if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
-        tracing::warn!(error = %e, chat = %Redacted(&chat), "media download failed");
-        return Err(CoreError::Failed(
-            "The attachment couldn't be downloaded. It may have expired on the phone.".into(),
-        ));
+        return Err(match e {
+            FetchError::Other(e) => e,
+            FetchError::Expired => CoreError::Failed(DOWNLOAD_FAILED.into()),
+        });
     }
     std::fs::rename(&tmp, &path).map_err(internal)?;
     ctx.store
@@ -314,6 +582,8 @@ pub(crate) async fn send(ctx: MediaCtx, req: SendMedia) -> Result<ChatMessage, C
         MessageKind::Sticker => ("sticker", MediaType::Sticker),
         _ => ("document", MediaType::Document),
     };
+    // Uploads use the same servers: ask here, where a refusal is waited out.
+    ctx.downloads.servers(&client, false).await?;
     let up = client
         .upload(data.clone(), wa_type, UploadOptions::default())
         .await
@@ -478,6 +748,63 @@ mod tests {
             a,
             cache_name("4917@s.whatsapp.net", "ABD", Some("image/jpeg"))
         );
+    }
+
+    #[test]
+    fn only_refused_links_ask_the_phone() {
+        for status in [401, 403, 404, 410] {
+            assert!(link_expired(Some(status)), "{status}");
+        }
+        for status in [None, Some(429), Some(500), Some(503)] {
+            assert!(!link_expired(status), "{status:?}");
+        }
+        let reuploads = Reuploads::default();
+        reuploads.clone().set_gone("a".into());
+        assert!(reuploads.is_gone("a") && !reuploads.is_gone("b"));
+    }
+
+    /// Many photos at once ask one at a time, wait when told to, and stop
+    /// asking for a while when WhatsApp keeps refusing.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limits_are_waited_out_then_rested() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let downloads = Downloads::default();
+        let asked = AtomicUsize::new(0);
+        let refusal = |e: &&str| (*e == "slow").then_some((429, None));
+
+        // Refused twice, then answered.
+        let got = downloads
+            .ask(
+                || async {
+                    match asked.fetch_add(1, Ordering::Relaxed) {
+                        0 | 1 => Err("slow"),
+                        n => Ok(n),
+                    }
+                },
+                refusal,
+            )
+            .await;
+        assert_eq!(got.ok(), Some(2));
+
+        // Another failure is not retried.
+        asked.store(0, Ordering::Relaxed);
+        let other = || async {
+            asked.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>("gone")
+        };
+        assert!(downloads.ask(other, refusal).await.is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        // Refused throughout: the first caller tries, the rest stay quiet.
+        asked.store(0, Ordering::Relaxed);
+        let slow = || async {
+            asked.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>("slow")
+        };
+        for _ in 0..20 {
+            assert!(downloads.ask(slow, refusal).await.is_err());
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), RATE_LIMIT_PAUSES.len() + 1);
     }
 
     #[test]

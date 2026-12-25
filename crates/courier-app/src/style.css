@@ -1,24 +1,43 @@
-/* GTK chrome tuned to the web UI's tokens (frontend/src/styles/tokens.css),
- * so the header bar and the page read as one surface. */
+/* The window behind the page: the Frost wash. The header bar and the web view
+ * are see-through, so both sit on this one backdrop. The values repeat
+ * --backdrop in frontend/src/styles/tokens.css; keep the two in step. The
+ * accent is the desktop's own, so it is not set here. */
 
 window.courier {
-  --accent-bg-color: #1b6b5f;
-  --accent-color: #1b6b5f;
-  --window-bg-color: #f6f8f8;
-  --headerbar-bg-color: #f6f8f8;
-  --headerbar-shade-color: #d9e0de;
+  background-color: #efeef4;
+  background-image:
+    radial-gradient(ellipse at 88% 0%, rgba(255, 224, 190, 0.6) 0%, rgba(255, 224, 190, 0) 46%),
+    radial-gradient(ellipse at 8% 12%, alpha(@accent_bg_color, 0.2) 0%, alpha(@accent_bg_color, 0) 52%),
+    radial-gradient(ellipse at 70% 105%, alpha(@accent_bg_color, 0.16) 0%, alpha(@accent_bg_color, 0) 55%),
+    linear-gradient(to bottom, mix(#f4f3f8, @accent_bg_color, 0.04), mix(#eae9f1, @accent_bg_color, 0.05));
 }
 
 /* Set from Shell::sync_theme. Not a prefers-color-scheme media query: that
  * tracks the system preference and ignores a scheme forced in Settings. */
 window.courier.dark {
-  --accent-bg-color: #3f9e8f;
-  --accent-color: #5fbfae;
-  --window-bg-color: #1b1f1e;
-  --headerbar-bg-color: #1b1f1e;
-  --headerbar-shade-color: #323a38;
+  background-color: #121317;
+  background-image:
+    radial-gradient(ellipse at 88% 0%, rgba(255, 160, 110, 0.06) 0%, rgba(255, 160, 110, 0) 46%),
+    radial-gradient(ellipse at 8% 12%, alpha(@accent_bg_color, 0.16) 0%, alpha(@accent_bg_color, 0) 52%),
+    radial-gradient(ellipse at 70% 105%, alpha(@accent_bg_color, 0.1) 0%, alpha(@accent_bg_color, 0) 55%),
+    linear-gradient(to bottom, mix(#17181d, @accent_bg_color, 0.04), mix(#0f1013, @accent_bg_color, 0.02));
 }
 
 headerbar.courier-header {
-  min-height: 40px;
+  min-height: 44px;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Call video, under the web view (call_video::Stage). Only painted while a
+ * video call shows; otherwise the wash has to come through. */
+.courier-stage.live {
+  background: #0c0c10;
+}
+
+.courier-pip {
+  border: 0;
+  border-radius: 14px;
+  background: #0c0c10;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
 }

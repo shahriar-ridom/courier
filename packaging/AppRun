@@ -1,0 +1,47 @@
+#!/bin/sh
+# Starts Courier from inside the AppImage.
+APPDIR=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+export APPDIR
+
+# With a C library older than the one Courier was built with, use the copy in
+# the image. Never the other way round: the system's graphics drivers may need
+# its newer one.
+unset COURIER_COMPAT
+ours=$(cat "$APPDIR/usr/compat/version")
+theirs=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed 's/.* //')
+if [ "$(printf '%s\n%s\n' "$ours" "${theirs:-0}" | sort -V | head -n 1)" != "$ours" ]; then
+  export COURIER_COMPAT="$APPDIR/usr/compat"
+fi
+
+if [ "${1:-}" = --version ]; then
+  exec "$APPDIR/usr/bin/courier" --version
+fi
+
+# WebKit draws the chats in a sandbox and stops at once if it can't have one.
+if ! "$APPDIR/usr/bin/bwrap" --unshare-user --unshare-net --ro-bind / / true 2>/dev/null; then
+  text="This system doesn't let Courier create the sandbox that protects your chats (user namespaces are restricted). See \"AppImage and AppArmor\" in Courier's README."
+  echo "courier: $text" >&2
+  if command -v zenity >/dev/null; then zenity --error --title=Courier --text="$text"
+  elif command -v kdialog >/dev/null; then kdialog --title Courier --error "$text"
+  elif command -v notify-send >/dev/null; then notify-send Courier "$text"
+  fi
+  exit 1
+fi
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/courier
+mkdir -p "$cache"
+lib=$APPDIR/usr/lib
+export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:$APPDIR/usr/share/fallback"
+export GSETTINGS_SCHEMA_DIR="$APPDIR/usr/share/glib-2.0/schemas"
+export GIO_MODULE_DIR="$lib/gio"
+export GDK_PIXBUF_MODULE_FILE="$lib/loaders.cache"
+export GST_PLUGIN_SYSTEM_PATH_1_0="$lib/gstreamer-1.0"
+export GST_PLUGIN_SCANNER_1_0="$lib/gst-plugin-scanner"
+export GST_REGISTRY_1_0="$cache/gstreamer-appimage.bin"
+export PIPEWIRE_MODULE_DIR="$lib/pipewire-0.3"
+export SPA_PLUGIN_DIR="$lib/spa-0.2"
+export PIPEWIRE_CONFIG_DIR="$APPDIR/usr/share/pipewire"
+unset GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0 GTK_PATH GTK_MODULES
+
+cd "$APPDIR" || exit 1
+exec usr/bin/courier "$@"

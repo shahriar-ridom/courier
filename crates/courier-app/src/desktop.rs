@@ -5,6 +5,56 @@ use std::{fs, path::PathBuf};
 
 use crate::{APP_DIR, APP_ID};
 
+const ICON: &[u8] =
+    include_bytes!("../../../data/icons/hicolor/256x256/apps/io.github.courier.Courier.png");
+
+/// Courier's icon as a file. Other programs, such as the notification server,
+/// only find the themed icon once Courier is installed.
+pub fn icon_file() -> Option<PathBuf> {
+    static FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = private_dir(glib::user_cache_dir(), "icon").join("courier.png");
+        if fs::read(&path).is_ok_and(|old| old == ICON) {
+            return Some(path);
+        }
+        fs::write(&path, ICON)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not write the icon"))
+            .ok()
+            .map(|()| path)
+    })
+    .clone()
+}
+
+/// The icon for notifications sent through GNotification.
+pub fn notification_icon() -> gio::Icon {
+    match icon_file() {
+        Some(path) => gio::FileIcon::new(&gio::File::for_path(path)).into(),
+        None => gio::ThemedIcon::new(APP_ID).into(),
+    }
+}
+
+/// The icon's pixels for tray hosts that cannot find it by name: width,
+/// height and ARGB bytes, for each size.
+pub fn icon_pixels() -> Vec<(i32, i32, Vec<u8>)> {
+    let Ok(full) = gtk::gdk_pixbuf::Pixbuf::from_read(ICON) else {
+        return Vec::new();
+    };
+    [24, 48, 96]
+        .into_iter()
+        .filter_map(|size| {
+            let p = full.scale_simple(size, size, gtk::gdk_pixbuf::InterpType::Hyper)?;
+            let bytes = p.read_pixel_bytes();
+            let (stride, width) = (p.rowstride() as usize, size as usize * 4);
+            let argb = bytes
+                .chunks(stride)
+                .flat_map(|row| row[..width].as_chunks::<4>().0)
+                .flat_map(|c| [c[3], c[0], c[1], c[2]])
+                .collect();
+            Some((size, size, argb))
+        })
+        .collect()
+}
+
 fn autostart_path() -> PathBuf {
     glib::user_config_dir()
         .join("autostart")
@@ -20,8 +70,7 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
             other => other,
         };
     }
-    let exe = std::env::current_exe()?;
-    let exe = exe.to_string_lossy();
+    let exe = crate::update::launch_path().to_string_lossy();
     // Desktop Entry Exec quoting: wrap in quotes, escape `"`, `` ` ``, `$` and `\`.
     let quoted: String = exe
         .chars()
@@ -85,5 +134,22 @@ pub fn set_launcher_count(app: &adw::Application, count: u32) {
         Some(&params),
     ) {
         tracing::debug!(error = %e, "launcher badge update failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_pixels_are_argb() {
+        let icons = icon_pixels();
+        assert_eq!(icons.len(), 3);
+        for (w, h, data) in icons {
+            assert_eq!(data.len(), (w * h * 4) as usize);
+            // See-through corner, solid middle.
+            assert_eq!(data[0], 0);
+            assert_eq!(data[((h / 2 * w + w / 2) * 4) as usize], 255);
+        }
     }
 }

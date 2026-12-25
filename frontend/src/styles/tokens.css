@@ -1,102 +1,234 @@
-/* Design tokens.
+/* Design tokens: Frost.
  *
- * Courier borrows from the post office, not from any messaging brand:
- * cool fog paper, lagoon ink for the accent, and an amber postmark reserved
- * for unread counts (the one loud element). Type is the system UI font so
- * the web content matches the GTK chrome around it. */
+ * Soft glass over a tinted wash, and one accent, which is the desktop's own.
+ * The shell sends it with `theme.changed`; ui/theme.ts sets --accent and
+ * --accent-fill, and every other accent colour here derives from those.
+ * Components use these names only. A new colour goes into both palettes.
+ *
+ * The `scope-*` classes pin one palette for a subtree: the stamp is paper in
+ * both themes, and the controls over call video are always dark. */
 
 :root {
-  --font-ui: system-ui, "Cantarell", "Inter", "Noto Sans", sans-serif;
-  --font-size: 14px;
-  --text-xs: 0.8125rem;   /* 11.4px  captions */
-  --text-sm: 0.875rem;    /* 12.25px secondary */
-  --text-md: 1rem;        /* 14px    body */
-  --text-lg: 1.25rem;     /* 17.5px  section titles */
-  --text-xl: 1.75rem;     /* 24.5px  view titles */
-  --leading-tight: 1.2;
+  --accent: #3d4fe0;
+  --accent-fill: #3d4fe0;
+  --on-accent: #ffffff;
+
+  --font-ui: system-ui, "Adwaita Sans", "Cantarell", "Inter", "Noto Sans", sans-serif;
+  --font-size: 15px;
+  --text-xs: 0.8rem;
+  --text-sm: 0.88rem;
+  --text-md: 1rem;
+  --text-lg: 1.15rem;
+  --text-xl: 1.55rem;
+  --leading-tight: 1.25;
   --leading-body: 1.45;
 
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 24px;
-  --space-6: 32px;
-  --space-7: 48px;
+  --radius-chip: 8px;
+  --radius-control: 10px;
+  --radius-track: 12px;
+  --radius-card: 14px;
+  --radius-pop: 16px;
+  --radius-bubble: 18px;
+  --radius-sheet: 20px;
+  --radius-pill: 999px;
 
-  --radius-control: 8px;
-  --radius-surface: 12px;
-  --radius-bubble: 16px;
+  --sidebar-width: 316px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 120ms;
+  --t-fade: 160ms;
+  --t-exit: 150ms;
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --t-press: 90ms;
 
-  --sidebar-width: 300px;
-  --motion-fast: 120ms;
-  --motion-base: 200ms;
-  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* Springs, sampled from the damped oscillator (response, damping ratio).
+   * --spring moves chrome and never overshoots (0.36 s, 1). --spring-pop is
+   * for small things answering a touch: knobs, reactions, new bubbles
+   * (0.34 s, 0.74). ui/motion.ts reads all four, so script and CSS agree. */
+  --t-spring: 480ms;
+  --spring: linear(0, 0.048, 0.155, 0.282, 0.407, 0.521, 0.619, 0.701, 0.768, 0.821, 0.863, 0.896, 0.921, 0.941, 0.956, 0.967, 0.975, 0.982, 0.986, 0.99, 0.993, 0.995, 0.996, 0.997, 1);
+  --t-pop: 500ms;
+  --spring-pop: linear(0, 0.041, 0.139, 0.266, 0.403, 0.534, 0.653, 0.754, 0.837, 0.902, 0.95, 0.985, 1.008, 1.022, 1.029, 1.032, 1.031, 1.028, 1.024, 1.02, 1.015, 1.012, 1.008, 1.006, 1.003, 1.002, 1.001, 1, 0.999, 0.999, 1);
 
-  /* Light: fog paper and lagoon ink. */
-  --c-canvas: #f6f8f8;
-  --c-sidebar: #edf1f0;
-  --c-surface: #ffffff;
-  --c-raised: #ffffff;
-  --c-line: #d9e0de;
-  --c-ink: #1a2321;
-  --c-ink-muted: #5b6966;
-  --c-accent: #1b6b5f;
-  --c-accent-ink: #ffffff;
-  --c-accent-soft: #d5ebe6;
-  --c-postmark: #e9a23b;
-  --c-postmark-ink: #2a1c05;
-  --c-danger: #b42318;
-  --c-focus: #1b6b5f;
-  --shadow-raised: 0 1px 2px rgb(16 32 28 / 0.08), 0 4px 16px rgb(16 32 28 / 0.06);
+  /* Tells people apart in avatars and group sender names. */
+  --tag-0: #e0554a;
+  --tag-1: #d99212;
+  --tag-2: #26a866;
+  --tag-3: #3d7cf0;
+  --tag-4: #9a5ee0;
+  --tag-5: #1aa898;
+  --tag-6: #e04b8e;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --c-canvas: #1b1f1e;
-    --c-sidebar: #161a19;
-    --c-surface: #222827;
-    --c-raised: #2a3130;
-    --c-line: #323a38;
-    --c-ink: #e4ebe9;
-    --c-ink-muted: #96a4a0;
-    --c-accent: #5fbfae;
-    --c-accent-ink: #0d2420;
-    --c-accent-soft: #1f3d38;
-    --c-postmark: #f0b54f;
-    --c-postmark-ink: #2a1c05;
-    --c-danger: #f97066;
-    --c-focus: #7fd3c3;
-    --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
+:root,
+.scope-light {
+  color-scheme: light;
+  --ink: #1c1e2b;
+  --ink-2: #4a4d60;
+  --ink-3: #626575;
+  --accent-text: color-mix(in srgb, var(--accent), black 50%);
+  --tint: color-mix(in srgb, white, var(--accent) 16%);
+  --tint-hi: color-mix(in srgb, white, var(--accent) 23%);
+  --hover-tint: color-mix(in srgb, var(--accent) 7%, transparent);
+  --select-tint: color-mix(in srgb, var(--accent) 15%, transparent);
+  --select-hover: color-mix(in srgb, var(--accent) 21%, transparent);
+  --select-edge: color-mix(in srgb, var(--accent) 20%, transparent);
+  --pressed: color-mix(in srgb, white, var(--accent) 13%);
+  --wash: color-mix(in srgb, #efeef4, var(--accent) 5%);
+  --rim: rgb(255 255 255 / 0.85);
+  --line: color-mix(in srgb, var(--ink) 10%, transparent);
+  --glass: rgb(255 255 255 / 0.55);
+  --sheet-top: rgb(255 255 255 / 0.7);
+  --sheet-bottom: rgb(255 255 255 / 0.38);
+  --bubble: rgb(255 255 255 / 0.95);
+  --raised: rgb(255 255 255 / 0.62);
+  --raised-hover: rgb(255 255 255 / 0.92);
+  --seg-on: rgb(255 255 255 / 0.95);
+  --field: rgb(255 255 255 / 0.7);
+  --field-focus: #ffffff;
+  --track: color-mix(in srgb, var(--ink) 7%, transparent);
+  --trough: color-mix(in srgb, var(--ink) 14%, transparent);
+  --control-off: color-mix(in srgb, var(--ink) 17%, transparent);
+  --check-bg: rgb(255 255 255 / 0.8);
+  --check-edge: color-mix(in srgb, var(--ink) 28%, transparent);
+  --knob: #ffffff;
+  --scroll: color-mix(in srgb, var(--ink) 25%, transparent);
+  --scroll-hover: color-mix(in srgb, var(--ink) 42%, transparent);
+  --plate-solid: #fafafd;
+  --plate: rgb(250 250 253 / 0.86);
+  --bar: rgb(248 248 252 / 0.8);
+  --glint: rgb(255 255 255 / 0.9);
+  --dialog-bg: color-mix(in srgb, #f4f4f8, var(--accent) 3%);
+  --scrim: rgb(28 30 43 / 0.32);
+  --shadow: color-mix(in srgb, #3c3b52, var(--accent) 30%);
+  --empty-icon: color-mix(in srgb, var(--ink-2) 55%, transparent);
+  --media-veil: rgb(255 255 255 / 0.62);
+  --play-bg: var(--ink);
+  --play-fg: #ffffff;
+  --error-ring: #e0594f;
+  --ok-fill: #1b8650;
+  --warn-fill: #e0a233;
+  --bad-fill: #d23c32;
+  --warning: #855300;
+  --error: #b02a21;
+  --destructive-bg: #d23c32;
+  --destructive: #b02a21;
+  --tag-ground: white;
+  --tag-ink: black;
+}
+
+:root[data-theme="dark"],
+.scope-dark {
+  color-scheme: dark;
+  --ink: #eeeef3;
+  --ink-2: #b8bac6;
+  --ink-3: #9a9dab;
+  --accent-text: color-mix(in srgb, var(--accent), white 50%);
+  --tint: color-mix(in srgb, #24252c, var(--accent) 26%);
+  --tint-hi: color-mix(in srgb, #24252c, var(--accent) 34%);
+  --hover-tint: rgb(255 255 255 / 0.06);
+  --select-tint: color-mix(in srgb, var(--accent) 26%, transparent);
+  --select-hover: color-mix(in srgb, var(--accent) 32%, transparent);
+  --select-edge: color-mix(in srgb, var(--accent) 50%, transparent);
+  --pressed: color-mix(in srgb, var(--accent) 22%, transparent);
+  --wash: color-mix(in srgb, #121317, var(--accent) 3%);
+  --rim: rgb(255 255 255 / 0.07);
+  --line: rgb(255 255 255 / 0.08);
+  --glass: color-mix(in srgb, color-mix(in srgb, #1f2026, var(--accent) 4%) 90%, transparent);
+  --sheet-top: rgb(255 255 255 / 0.045);
+  --sheet-bottom: rgb(255 255 255 / 0.01);
+  --bubble: color-mix(in srgb, #2e2f37, var(--accent) 4%);
+  --raised: rgb(255 255 255 / 0.07);
+  --raised-hover: rgb(255 255 255 / 0.11);
+  --seg-on: color-mix(in srgb, #393a44, var(--accent) 8%);
+  --field: rgb(0 0 0 / 0.22);
+  --field-focus: rgb(0 0 0 / 0.3);
+  --track: rgb(0 0 0 / 0.22);
+  --trough: rgb(255 255 255 / 0.14);
+  --control-off: rgb(255 255 255 / 0.15);
+  --check-bg: rgb(255 255 255 / 0.05);
+  --check-edge: rgb(255 255 255 / 0.3);
+  --knob: #f4f4f8;
+  --scroll: rgb(255 255 255 / 0.22);
+  --scroll-hover: rgb(255 255 255 / 0.4);
+  --plate-solid: color-mix(in srgb, #2a2b33, var(--accent) 4%);
+  --plate: color-mix(in srgb, var(--plate-solid) 90%, transparent);
+  --bar: color-mix(in srgb, color-mix(in srgb, #202127, var(--accent) 4%) 84%, transparent);
+  --glint: rgb(255 255 255 / 0.14);
+  --dialog-bg: color-mix(in srgb, #202127, var(--accent) 3%);
+  --scrim: rgb(0 0 0 / 0.5);
+  --shadow: #000000;
+  --empty-icon: color-mix(in srgb, var(--ink-2) 40%, transparent);
+  --media-veil: rgb(12 12 16 / 0.62);
+  --play-bg: var(--ink);
+  --play-fg: #16171c;
+  --error-ring: #ff6b61;
+  --ok-fill: #1b8650;
+  --warn-fill: #f2b84b;
+  --bad-fill: #ff6b61;
+  --warning: #f2b84b;
+  --error: #ff8a80;
+  --destructive-bg: #c9382f;
+  --destructive: #ff8a80;
+  --tag-ground: #24252c;
+  --tag-ink: white;
+}
+
+/* Shadows are built from the tokens above, so they follow a scope too. */
+:root,
+.scope-light,
+.scope-dark {
+  --shadow-sheet:
+    inset 0 1px 0 var(--rim), 0 18px 40px -16px color-mix(in srgb, var(--shadow) 32%, transparent),
+    0 2px 6px color-mix(in srgb, var(--shadow) 8%, transparent);
+  --shadow-raised: 0 1px 2px color-mix(in srgb, var(--shadow) 14%, transparent), 0 0 0 1px var(--line);
+  --shadow-pop: 0 0 0 1px var(--line), 0 18px 40px -10px color-mix(in srgb, var(--shadow) 40%, transparent);
+  /* Glass that floats over content. --plate and --bar are dense enough that
+   * text keeps 4.5:1 over a black or a white picture. A lit top edge, a hairline, a low shadow. */
+  --shadow-glass:
+    inset 0 1px 0 var(--glint), 0 0 0 1px var(--line), 0 2px 6px color-mix(in srgb, var(--shadow) 10%, transparent),
+    0 16px 36px -12px color-mix(in srgb, var(--shadow) 42%, transparent);
+  --blur: blur(22px) saturate(1.7);
+}
+
+/* Where nothing blurs what is behind it, glass has to be solid to be read. */
+:root:is([data-high-contrast], [data-solid]),
+:root:is([data-high-contrast], [data-solid]) :is(.scope-light, .scope-dark) {
+  --plate: var(--plate-solid);
+  --bar: var(--plate-solid);
+  --blur: none;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root,
+  .scope-light,
+  .scope-dark,
+  :root[data-theme="dark"] {
+    --plate: var(--plate-solid);
+    --bar: var(--plate-solid);
   }
+}
+
+/* The wash. In the app the GTK window paints it (courier-app/src/style.css)
+ * so it runs unbroken under the header bar; keep the two in step. */
+:root {
+  --backdrop:
+    radial-gradient(ellipse at 88% 0%, rgb(255 224 190 / 0.6) 0%, rgb(255 224 190 / 0) 46%),
+    radial-gradient(ellipse at 8% 12%, color-mix(in srgb, var(--accent) 20%, transparent) 0%, transparent 52%),
+    radial-gradient(ellipse at 70% 105%, color-mix(in srgb, var(--accent) 16%, transparent) 0%, transparent 55%),
+    linear-gradient(to bottom, color-mix(in srgb, #f4f3f8, var(--accent) 4%), color-mix(in srgb, #eae9f1, var(--accent) 5%));
 }
 
 :root[data-theme="dark"] {
-  --c-canvas: #1b1f1e;
-  --c-sidebar: #161a19;
-  --c-surface: #222827;
-  --c-raised: #2a3130;
-  --c-line: #323a38;
-  --c-ink: #e4ebe9;
-  --c-ink-muted: #96a4a0;
-  --c-accent: #5fbfae;
-  --c-accent-ink: #0d2420;
-  --c-accent-soft: #1f3d38;
-  --c-postmark: #f0b54f;
-  --c-postmark-ink: #2a1c05;
-  --c-danger: #f97066;
-  --c-focus: #7fd3c3;
-  --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
+  --backdrop:
+    radial-gradient(ellipse at 88% 0%, rgb(255 160 110 / 0.06) 0%, rgb(255 160 110 / 0) 46%),
+    radial-gradient(ellipse at 8% 12%, color-mix(in srgb, var(--accent) 16%, transparent) 0%, transparent 52%),
+    radial-gradient(ellipse at 70% 105%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 55%),
+    linear-gradient(to bottom, color-mix(in srgb, #17181d, var(--accent) 4%), color-mix(in srgb, #0f1013, var(--accent) 2%));
 }
 
 :root[data-high-contrast] {
-  --c-line: currentColor;
-  --c-ink-muted: var(--c-ink);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :root {
-    --motion-fast: 0ms;
-    --motion-base: 0ms;
-  }
+  --line: color-mix(in srgb, var(--ink) 60%, transparent);
+  --rim: color-mix(in srgb, var(--ink) 60%, transparent);
+  --ink-2: var(--ink);
+  --ink-3: var(--ink);
 }

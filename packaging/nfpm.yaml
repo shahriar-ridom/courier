@@ -1,0 +1,100 @@
+# The .deb, .rpm and Arch packages. packaging/build.sh sets the variables.
+name: courier
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: "1"
+section: net
+priority: optional
+maintainer: Courier contributors <noreply@github.com>
+description: |
+  Unofficial WhatsApp client for the Linux desktop
+  Chats, voice and video calls in a native GTK window. Not affiliated with
+  WhatsApp or Meta.
+vendor: Courier
+homepage: ${HOMEPAGE}
+license: MIT
+
+contents:
+  - src: ${STAGE}/courier
+    dst: /usr/bin/courier
+    file_info: { mode: 0755 }
+  # Tells the updater which kind of package to fetch.
+  - src: ${STAGE}/package-deb
+    dst: /usr/share/courier/package
+    packager: deb
+  - src: ${STAGE}/package-rpm
+    dst: /usr/share/courier/package
+    packager: rpm
+  - src: ${STAGE}/package-arch
+    dst: /usr/share/courier/package
+    packager: archlinux
+  - src: data/io.github.courier.Courier.desktop
+    dst: /usr/share/applications/io.github.courier.Courier.desktop
+  - src: data/icons/hicolor/256x256/apps/io.github.courier.Courier.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.courier.Courier.png
+  - src: data/icons/hicolor/scalable/apps/io.github.courier.Courier.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.courier.Courier.svg
+  - src: data/icons/hicolor/symbolic/apps/io.github.courier.Courier-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/io.github.courier.Courier-symbolic.svg
+  - src: LICENSE
+    dst: /usr/share/doc/courier/copyright
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/courier/LICENSE
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/courier/LICENSE
+    packager: archlinux
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC})
+      - libgcc-s1
+      - libgtk-4-1 (>= 4.14)
+      - libadwaita-1-0 (>= 1.6)
+      - libwebkitgtk-6.0-4 (>= 2.48)
+      - libgstreamer1.0-0
+      - libgstreamer-plugins-base1.0-0
+      - libopus0
+      - gstreamer1.0-plugins-base
+      - gstreamer1.0-plugins-good
+    recommends:
+      - gstreamer1.0-plugins-bad
+      - gstreamer1.0-plugins-ugly
+      - gstreamer1.0-libav
+      - gstreamer1.0-pipewire
+      - pkexec
+      - xdg-desktop-portal
+  rpm:
+    # Library names, because Fedora and openSUSE name the packages differently.
+    depends:
+      - libc.so.6(GLIBC_${GLIBC})(64bit)
+      - libgtk-4.so.1()(64bit)
+      - libadwaita-1.so.0()(64bit)
+      - libwebkitgtk-6.0.so.4()(64bit)
+      - libgstapp-1.0.so.0()(64bit)
+      - libopus.so.0()(64bit)
+    recommends:
+      - gstreamer1-plugins-good
+      - gstreamer1-plugins-bad-free
+      - gstreamer1-plugin-openh264
+      - pipewire-gstreamer
+      - polkit
+      - xdg-desktop-portal
+  archlinux:
+    depends:
+      - glibc>=${GLIBC}
+      - gtk4
+      - libadwaita
+      - webkitgtk-6.0
+      - gst-plugins-base
+      - gst-plugins-good
+      - gst-plugin-pipewire
+      - opus
+      - polkit
+
+rpm:
+  summary: Unofficial WhatsApp client for the Linux desktop
+  group: Applications/Internet

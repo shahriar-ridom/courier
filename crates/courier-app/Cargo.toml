@@ -24,8 +24,16 @@ gst_app = { package = "gstreamer-app", version = "0.25" }
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+semver = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "tracing-log"] }
+
+[features]
+# OpenSSL built in, for release binaries that must run on every distribution:
+# some ship libcrypto.so.3 and others libcrypto.so.4.
+portable = ["courier-core/portable"]
 
 [lints]
 workspace = true

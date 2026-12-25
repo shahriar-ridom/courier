@@ -17,6 +17,7 @@ pub struct Config {
     pub color_scheme: ColorScheme,
     pub zoom: f64,
     pub spell_check: bool,
+    pub check_updates: bool,
     /// Read once at startup.
     pub hardware_acceleration: bool,
     pub window_width: i32,
@@ -36,6 +37,7 @@ impl Default for Config {
             color_scheme: ColorScheme::System,
             zoom: 1.0,
             spell_check: true,
+            check_updates: true,
             hardware_acceleration: true,
             window_width: 1100,
             window_height: 720,
@@ -103,6 +105,7 @@ impl Config {
             color_scheme: self.color_scheme,
             zoom: self.zoom,
             spell_check: self.spell_check,
+            check_updates: self.check_updates,
             tray_available,
         }
     }
@@ -127,6 +130,9 @@ impl Config {
         }
         if let Some(v) = patch.spell_check {
             self.spell_check = v;
+        }
+        if let Some(v) = patch.check_updates {
+            self.check_updates = v;
         }
         *self != before
     }

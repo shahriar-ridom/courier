@@ -126,6 +126,17 @@ fn core_error(e: CoreError) -> IpcError {
 
 /// Requests served by the messaging core, answered asynchronously.
 async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, IpcError> {
+    // Updates work without the core: a fix for it may be what is waiting.
+    match request {
+        Request::UpdateGet => return Ok(Response::Update(shell.updater.info())),
+        Request::UpdateCheck => {
+            crate::update::check(shell, true).await;
+            return Ok(Response::Update(shell.updater.info()));
+        }
+        Request::UpdateInstall => return crate::update::install(shell).map(|()| Response::Done),
+        Request::UpdateRestart => return crate::update::restart(shell).map(|()| Response::Done),
+        _ => {}
+    }
     let Some(core) = shell.core() else {
         return Err(IpcError::new(
             ErrorCode::NotReady,
@@ -218,6 +229,9 @@ async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, 
                 .map_err(|e| IpcError::new(ErrorCode::Failed, e))
         }
         Request::MediaPick => Ok(Response::Picked(crate::attach::pick(shell).await)),
+        Request::MediaPaste => Ok(Response::Picked(
+            crate::attach::paste(&shell.web.clipboard()).await,
+        )),
         Request::MediaDiscard { tokens } => {
             tokens.iter().for_each(|t| crate::media::forget(t));
             Ok(Response::Done)
@@ -252,9 +266,15 @@ async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, 
                 .map_err(|e| IpcError::new(ErrorCode::Failed, e))
         }
         Request::CallGet => core.call().await.map(Response::Call).map_err(core_error),
-        Request::CallStart { chat } => crate::call_ctl::start(shell, chat)
+        Request::CallStart { chat, video } => crate::call_ctl::start(shell, chat, video)
             .await
             .map(|info| Response::Call(Some(info))),
+        Request::CallVideo { source } => crate::call_ctl::set_video(shell, source)
+            .await
+            .map(|()| Response::Done),
+        Request::CallVideoAnswer { accept } => crate::call_ctl::video_answer(shell, accept)
+            .await
+            .map(|()| Response::Done),
         Request::CallAccept => crate::call_ctl::accept(shell)
             .await
             .map(|()| Response::Done),
@@ -289,7 +309,11 @@ async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, 
         Request::AppInfo
         | Request::SettingsGet
         | Request::SettingsUpdate(_)
-        | Request::LinkOpen { .. } => Err(IpcError::new(ErrorCode::Internal, "misrouted request")),
+        | Request::LinkOpen { .. }
+        | Request::UpdateGet
+        | Request::UpdateCheck
+        | Request::UpdateInstall
+        | Request::UpdateRestart => Err(IpcError::new(ErrorCode::Internal, "misrouted request")),
     }
 }
 
@@ -297,7 +321,13 @@ async fn core_dispatch(shell: &Rc<Shell>, request: Request) -> Result<Response, 
 fn dispatch(shell: &Shell, request: Request) -> Result<Response, IpcError> {
     match request {
         Request::AppInfo => Ok(Response::AppInfo(app_info())),
-        Request::SettingsGet => Ok(Response::Settings(shell.settings())),
+        Request::SettingsGet => {
+            // The page asks this first, with its listeners in place. Events
+            // sent when the load finishes can come before its script runs.
+            shell.sync_theme();
+            shell.sync_focus();
+            Ok(Response::Settings(shell.settings()))
+        }
         Request::SettingsUpdate(patch) => Ok(Response::Settings(shell.update_settings(&patch))),
         Request::LinkOpen { url } => {
             crate::desktop::open_external(&url, Some(shell.window.upcast_ref()));
@@ -309,7 +339,7 @@ fn dispatch(shell: &Shell, request: Request) -> Result<Response, IpcError> {
 
 fn app_info() -> AppInfo {
     AppInfo {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::update::VERSION.into(),
         gtk: format!(
             "{}.{}.{}",
             gtk::major_version(),

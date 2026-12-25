@@ -10,6 +10,7 @@ import {
   type AudioDevices,
   type CallInfo,
   type CallRecord,
+  type VideoSource,
   type ChatMessage,
   type ChatPatch,
   type ChatSummary,
@@ -26,6 +27,7 @@ import {
   type SessionState,
   type Settings,
   type SettingsPatch,
+  type UpdateInfo,
 } from "./generated";
 
 interface WebKitHandler {
@@ -171,6 +173,9 @@ export const api = {
   async mediaPick(): Promise<PickedFile[]> {
     return expect(await call({ method: "media.pick" }), "picked").data;
   },
+  async mediaPaste(): Promise<PickedFile[]> {
+    return expect(await call({ method: "media.paste" }), "picked").data;
+  },
   async mediaDiscard(tokens: string[]): Promise<void> {
     if (tokens.length) expect(await call({ method: "media.discard", params: { tokens } }), "done");
   },
@@ -193,8 +198,14 @@ export const api = {
   async call(): Promise<CallInfo | null> {
     return expect(await call({ method: "call.get" }), "call").data ?? null;
   },
-  async callStart(chat: string): Promise<CallInfo | null> {
-    return expect(await call({ method: "call.start", params: { chat } }), "call").data ?? null;
+  async callStart(chat: string, video: boolean): Promise<CallInfo | null> {
+    return expect(await call({ method: "call.start", params: { chat, video } }), "call").data ?? null;
+  },
+  async callVideo(source: VideoSource): Promise<void> {
+    expect(await call({ method: "call.video", params: { source } }), "done");
+  },
+  async callVideoAnswer(accept: boolean): Promise<void> {
+    expect(await call({ method: "call.video_answer", params: { accept } }), "done");
   },
   async callAccept(): Promise<void> {
     expect(await call({ method: "call.accept" }), "done");
@@ -217,6 +228,18 @@ export const api = {
   async audioSelect(input?: string, output?: string): Promise<AudioDevices> {
     const params = { ...(input !== undefined ? { input } : {}), ...(output !== undefined ? { output } : {}) };
     return expect(await call({ method: "audio.select", params }), "devices").data;
+  },
+  async update(): Promise<UpdateInfo> {
+    return expect(await call({ method: "update.get" }), "update").data;
+  },
+  async updateCheck(): Promise<UpdateInfo> {
+    return expect(await call({ method: "update.check" }), "update").data;
+  },
+  async updateInstall(): Promise<void> {
+    expect(await call({ method: "update.install" }), "done");
+  },
+  async updateRestart(): Promise<void> {
+    expect(await call({ method: "update.restart" }), "done");
   },
 };
 

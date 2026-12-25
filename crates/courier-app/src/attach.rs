@@ -2,7 +2,7 @@
 //! shows the system chooser (portal-aware through GTK) and keeps paths to itself.
 
 use courier_ipc::{MessageKind, PickedFile};
-use gtk::{gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
+use gtk::{gdk, gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
 use std::path::{Path, PathBuf};
 
 use crate::{media, shell::Shell};
@@ -24,14 +24,98 @@ pub async fn pick(shell: &Shell) -> Vec<PickedFile> {
         .collect()
 }
 
-/// Files dropped on the window, registered like picked ones.
-pub fn dropped(files: &[gio::File]) -> Vec<PickedFile> {
-    files
+/// Whether a clipboard or a drag holds files or a picture.
+pub fn holds_files(formats: &gdk::ContentFormats) -> bool {
+    let formats = formats.clone().union_deserialize_types();
+    formats.contains_type(gdk::FileList::static_type())
+        || formats.contains_type(gdk::Texture::static_type())
+}
+
+/// What the clipboard holds, registered like picked files. A picture that
+/// comes along with text (from an office document, say) loses to the text.
+pub async fn paste(clipboard: &gdk::Clipboard) -> Vec<PickedFile> {
+    let formats = clipboard.formats().union_deserialize_types();
+    if formats.contains_type(gdk::FileList::static_type()) {
+        let list = clipboard
+            .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
+            .await;
+        let files = register_list(list.ok());
+        if !files.is_empty() {
+            return files;
+        }
+    }
+    if !formats.contains_type(gdk::Texture::static_type())
+        || formats.contains_type(glib::Type::STRING)
+    {
+        return Vec::new();
+    }
+    let picture = clipboard.read_texture_future().await.ok().flatten();
+    keep_picture(picture, "Pasted picture.png").await
+}
+
+/// What was dropped on the window. Browsers give a picture's web address as a
+/// "file" with no path, and the picture itself beside it.
+pub async fn dropped(drop: &gdk::Drop) -> Vec<PickedFile> {
+    let formats = drop.formats().union_deserialize_types();
+    if formats.contains_type(gdk::FileList::static_type()) {
+        let list = drop
+            .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
+            .await;
+        let files = register_list(list.ok());
+        if !files.is_empty() {
+            return files;
+        }
+    }
+    if !formats.contains_type(gdk::Texture::static_type()) {
+        return Vec::new();
+    }
+    let picture = drop
+        .read_value_future(gdk::Texture::static_type(), glib::Priority::DEFAULT)
+        .await
+        .ok()
+        .and_then(|v| v.get::<gdk::Texture>().ok());
+    keep_picture(picture, "Dropped picture.png").await
+}
+
+fn register_list(list: Option<glib::Value>) -> Vec<PickedFile> {
+    list.and_then(|v| v.get::<gdk::FileList>().ok())
+        .map(|l| l.files())
+        .unwrap_or_default()
         .iter()
         .filter_map(|f| f.path())
         .take(32)
         .filter_map(|p| media::register(&p))
         .collect()
+}
+
+/// Write a picture that is not a file yet to the private runtime folder. It
+/// is deleted once sent or removed, and the folder empties at log-out.
+async fn keep_picture(picture: Option<gdk::Texture>, name: &str) -> Vec<PickedFile> {
+    let Some(picture) = picture else {
+        return Vec::new();
+    };
+    let dir = glib::user_runtime_dir().join(crate::APP_DIR);
+    let path = dir.join(format!(
+        "picture-{:08x}{:08x}.png",
+        glib::random_int(),
+        glib::random_int()
+    ));
+    let target = path.clone();
+    // Encoding a large screenshot takes a while; keep it off the main thread.
+    let written = gio::spawn_blocking(move || {
+        courier_core::paths::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+        courier_core::paths::write_private(&target, &picture.save_to_png_bytes())
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => media::register_temporary(&path, name).into_iter().collect(),
+        Ok(Err(error)) => {
+            tracing::warn!(error, "couldn't keep the picture");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Dimensions and a small JPEG preview, computed off the main thread.
@@ -150,6 +234,58 @@ pub async fn open(shell: &Shell, file: courier_core::MediaFile) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a display: `xvfb-run cargo test -p courier pictures_are -- --ignored`.
+    #[test]
+    #[ignore = "needs a display"]
+    fn pictures_are_kept_until_forgotten() {
+        gtk::init().unwrap();
+        let pixels = glib::Bytes::from_owned(vec![200u8; 4 * 3 * 4]);
+        let texture = gdk::MemoryTexture::new(4, 3, gdk::MemoryFormat::R8g8b8a8, &pixels, 16);
+        assert!(holds_files(&gdk::ContentFormats::new(&["image/png"])));
+        assert!(holds_files(&gdk::ContentFormats::new(&["text/uri-list"])));
+        assert!(!holds_files(&gdk::ContentFormats::new(&["text/plain"])));
+
+        let clipboard = gdk::Display::default().unwrap().clipboard();
+        let paste = || glib::MainContext::default().block_on(paste(&clipboard));
+        clipboard.set_text("just text");
+        assert!(paste().is_empty());
+        // Office documents offer a picture of the copied text as well.
+        clipboard
+            .set_content(Some(&gdk::ContentProvider::new_union(&[
+                gdk::ContentProvider::for_value(&"text".to_value()),
+                gdk::ContentProvider::for_value(&texture.to_value()),
+            ])))
+            .unwrap();
+        assert!(paste().is_empty());
+
+        clipboard.set_texture(&texture);
+        let files = paste();
+        let [file] = files.as_slice() else {
+            panic!("one picture expected");
+        };
+        assert_eq!(file.name, "Pasted picture.png");
+        assert_eq!(file.kind, MessageKind::Image);
+        let kept = media::picked(&file.token).unwrap();
+        assert_eq!(kept.mime, "image/png");
+        assert!(kept.path.exists());
+        media::forget(&file.token);
+        assert!(!kept.path.exists());
+
+        // A file of the user's own, copied in the file manager, is only
+        // forgotten.
+        let own = std::env::temp_dir().join(format!("courier-own-{}.txt", std::process::id()));
+        std::fs::write(&own, "x").unwrap();
+        let list = gdk::FileList::from_array(&[gio::File::for_path(&own)]);
+        clipboard
+            .set_content(Some(&gdk::ContentProvider::for_value(&list.to_value())))
+            .unwrap();
+        let files = paste();
+        assert_eq!(files.len(), 1);
+        media::forget(&files[0].token);
+        assert!(own.exists());
+        std::fs::remove_file(own).unwrap();
+    }
 
     #[test]
     fn suggested_names_stay_in_the_folder() {

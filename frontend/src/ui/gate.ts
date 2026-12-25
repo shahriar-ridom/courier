@@ -4,6 +4,8 @@
 
 import type { QrCode, SessionState } from "../ipc/generated";
 import { h } from "./dom";
+import { appIcon } from "./logo";
+import { confirmAction } from "./menu";
 
 export interface GateActions {
   createPassphrase(passphrase: string): Promise<void>;
@@ -45,6 +47,28 @@ function qrSvg(qr: QrCode): SVGSVGElement {
   const path = document.createElementNS(SVG_NS, "path");
   path.setAttribute("d", d);
   svg.append(path);
+  return svg;
+}
+
+/** The cancellation on a used stamp, dated today. */
+function postmark(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 210 96");
+  svg.setAttribute("class", "postmark");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  const wave = (y: number): string => `M4 ${y}c14-10 22 10 36 0s22 10 36 0s22 10 36 0`;
+  path.setAttribute("d", `${[24, 40, 56, 72].map(wave).join("")}M162 4a44 44 0 1 0 0 88a44 44 0 0 0 0-88zM162 14a34 34 0 1 0 0 68a34 34 0 0 0 0-68z`);
+  svg.append(path);
+  const today = new Date();
+  const lines = [today.toLocaleDateString(undefined, { day: "numeric", month: "short" }), String(today.getFullYear())];
+  for (const [i, line] of lines.entries()) {
+    const text = document.createElementNS(SVG_NS, "text");
+    text.setAttribute("x", "162");
+    text.setAttribute("y", String(45 + i * 17));
+    text.textContent = line;
+    svg.append(text);
+  }
   return svg;
 }
 
@@ -105,7 +129,7 @@ function page(title: string, ...body: (Node | null)[]): HTMLElement {
   return h(
     "section",
     { class: "gate", attrs: { "aria-labelledby": "gate-title" } },
-    h("div", { class: "gate__copy" }, h("h1", { attrs: { id: "gate-title" }, text: title }), ...body),
+    h("div", { class: "gate__copy" }, appIcon("gate__icon"), h("h1", { attrs: { id: "gate-title" }, text: title }), ...body),
   );
 }
 
@@ -119,10 +143,12 @@ function linkButton(label: string, onClick: () => void, key: string): HTMLButton
 }
 
 function confirmReset(actions: GateActions, what: string): void {
-  // Native confirm keeps this destructive step deliberate without a custom modal.
-  if (window.confirm(`${what}\n\nThis deletes the chats saved on this computer. Your phone keeps everything. You will link Courier again.`)) {
-    void actions.reset();
-  }
+  confirmAction(
+    what,
+    "This deletes the chats saved on this computer. Your phone keeps everything, and you link Courier again afterwards.",
+    "Remove",
+    () => void actions.reset(),
+  );
 }
 
 // ---- Views -----------------------------------------------------------------
@@ -236,7 +262,7 @@ function pairing(state: Extract<SessionState, { state: "pairing" }>, actions: Ga
         "div",
         { class: "stamp__face stamp__face--code" },
         h("p", { class: "pair-code", attrs: { "aria-label": `Code ${code.split("").join(" ")}` }, text: shown }),
-        h("p", { class: "muted", text: "Type this on your phone." }),
+        h("p", { class: "muted", text: "Type this on your phone" }),
       );
     } else {
       const phone = h("input", {
@@ -269,8 +295,9 @@ function pairing(state: Extract<SessionState, { state: "pairing" }>, actions: Ga
   } else {
     face = h(
       "div",
-      { class: "stamp__face" },
-      h("p", { class: "stamp__status", text: "The code expired" }),
+      { class: "stamp__face stamp__face--expired" },
+      postmark(),
+      h("p", { class: "stamp__status", text: "This code expired" }),
       h("button", {
         class: "button button--primary",
         text: "Show a new code",
@@ -286,11 +313,12 @@ function pairing(state: Extract<SessionState, { state: "pairing" }>, actions: Ga
     h(
       "div",
       { class: "onboarding__copy" },
+      appIcon("gate__icon"),
       h("h1", { attrs: { id: "gate-title" }, text: "Link Courier to your phone" }),
       h(
         "p",
         { class: "lede" },
-        "Courier works as a linked device. Your phone keeps your account; this computer gets its own end-to-end encrypted session.",
+        "Your phone keeps your account. This computer becomes a linked device with its own end-to-end encrypted session.",
       ),
       h("ol", { class: "steps" }, ...steps.map((s) => h("li", { text: s }))),
       errorLine(state.error),
@@ -304,18 +332,18 @@ function pairing(state: Extract<SessionState, { state: "pairing" }>, actions: Ga
         "pair-mode",
       ),
     ),
-    h("figure", { class: "stamp", attrs: { "aria-live": "polite" } }, face),
+    h("figure", { class: "stamp", attrs: { "aria-live": "polite" } }, h("div", { class: "stamp__paper scope-light" }, face)),
   );
 }
 
 function connecting(state: Extract<SessionState, { state: "connecting" }>): HTMLElement {
   return page(
-    state.syncing ? "Linked. Bringing in your chats" : "Connecting to WhatsApp",
+    state.syncing ? "Bringing in your chats" : "Connecting to WhatsApp",
     h(
       "p",
       { class: "lede" },
       state.syncing
-        ? "Your phone is sending recent chats. Keep it online until this finishes."
+        ? "Your phone is linked and sending recent chats. Keep it online until this finishes."
         : "This usually takes a few seconds.",
     ),
     h("div", { class: "progress", attrs: { role: "progressbar", "aria-label": "Connecting" } }),

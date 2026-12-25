@@ -52,7 +52,8 @@ Each entry: context, decision, consequences, status. New entries go at the end.
   controls and video frames handed to it.
 * **Status.** Accepted for audio (step A, 2026-11-06): the shell owns the
   GStreamer pipelines and gives the core `async_channel` PCM endpoints
-  (`AudioIo`). Echo cancellation uses `webrtcdsp`. Video is still proposed.
+  (`AudioIo`). Echo cancellation uses `webrtcdsp`. Video (step B,
+  2026-11-12) follows the same shape with `VideoIo`; see TD-014.
 
 ## TD-006 Tray via ksni (StatusNotifierItem), blocking API
 
@@ -142,3 +143,51 @@ Each entry: context, decision, consequences, status. New entries go at the end.
   sender-chosen file name is reduced to its last path component. Unknown
   types open through the app chooser.
 * **Status.** Accepted.
+
+## TD-014 Call video: GStreamer codecs, a native layer under the page
+
+* **Context.** whatsapp-rust moves H.264 access units and never touches
+  pixels. WebKit media capture and WebRTC stay off (TD-010), and the page has
+  no way to receive a live stream except through IPC as JSON.
+* **Decision.**
+  * Codecs in the shell with GStreamer, like the audio (TD-012). Encode with
+    `x264enc` (fallback `openh264enc`), decode with `avdec_h264` (fallback
+    `openh264dec`). Constrained Baseline, 15 frames per second, an IDR every
+    2 s, SPS and PPS repeated. The core receives `VideoIo`: a channel of
+    access units out and a channel of `VideoFrame` in.
+  * Decoded RGBA frames become `GdkMemoryTexture`s in a `GtkPicture` that
+    lies under the web view. During a video call the web view's background
+    is transparent and the page leaves the call screen unpainted (`html.stage`),
+    so the HTML controls sit over the picture. No frame crosses the IPC
+    bridge. No new crate and no `gtk4paintablesink` plugin are needed.
+  * Screen capture through the xdg-desktop-portal ScreenCast interface, over
+    GDBus from `gio` (`screencast.rs`). The portal's picker is the only way
+    to a screen; the app receives one PipeWire stream.
+  * One video plane per call. "Camera off" sends a black frame instead of
+    stopping video, because the library's `stop_video` also stops decoding
+    the other side. Changing the source (camera, screen, blank) restarts the
+    capture pipeline; the new encoder opens with an IDR.
+* **Consequences.** Runtime needs an H.264 encoder and decoder from
+  GStreamer (gst-plugins-ugly and gst-libav, or the openh264 plugin), and a
+  portal backend with ScreenCast for sharing. Encoding is in software and
+  the bitrate is fixed. The corner picture's place (192 x 144, 16 px from
+  the top right) is agreed between `call_video::Stage` and `call.css`.
+* **Status.** Accepted, verified live on 2026-11-12 for video the other
+  side turns on. Video Courier turns on does not decode on the phone
+  (ROADMAP, Phase 5 step B); the UI only offers Camera and Share screen on
+  the other side's video until that is solved.
+
+## TD-015 Call audio as standard Opus, not MLOW
+
+* **Context.** Once a call carries video, the phone sends MLOW at a low rate
+  that whatsapp-rust 0.7.0's decoder drops ("the 1:1 decoder is 16kHz /
+  low_rate=0 / 60ms only"): the other side fell silent (live test,
+  2026-11-12).
+* **Decision.** Calls use the library's encoded audio with
+  `AudioFormat::OPUS_16KHZ_60MS`. Without the MLOW capability the phone
+  sends Opus. The core turns the shell's PCM frames into Opus and back with
+  the library's `WaOpusEncoder`/`WaOpusDecoder`, one thread each way, and
+  applies mute itself (the library's mute covers PCM mode only). The shell's
+  `AudioIo` is unchanged.
+* **Status.** Accepted. Verified live on 2026-11-12: audio both ways on
+  voice and video calls.

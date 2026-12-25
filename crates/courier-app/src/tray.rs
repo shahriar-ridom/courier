@@ -16,6 +16,7 @@ pub enum TrayCmd {
 pub struct CourierTray {
     tx: async_channel::Sender<TrayCmd>,
     icon_theme_path: String,
+    pixels: Vec<ksni::Icon>,
     unread: u32,
 }
 
@@ -53,6 +54,10 @@ impl ksni::Tray for CourierTray {
 
     fn icon_name(&self) -> String {
         APP_ID.into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.pixels.clone()
     }
 
     fn icon_theme_path(&self) -> String {
@@ -99,9 +104,18 @@ impl ksni::Tray for CourierTray {
 
 /// `None` when no StatusNotifier host is running; closing the window then quits.
 pub fn spawn(tx: async_channel::Sender<TrayCmd>, icon_theme_path: String) -> Option<Handle> {
+    let pixels = crate::desktop::icon_pixels()
+        .into_iter()
+        .map(|(width, height, data)| ksni::Icon {
+            width,
+            height,
+            data,
+        })
+        .collect();
     match (CourierTray {
         tx,
         icon_theme_path,
+        pixels,
         unread: 0,
     })
     .spawn()

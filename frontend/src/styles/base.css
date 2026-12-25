@@ -1,3 +1,7 @@
+/* Reset, type and the shared controls. Frost has three control shapes:
+ * raised (.button), ghost (.ghost-button) and grouped (.segmented), plus one
+ * filled primary per view. */
+
 *,
 *::before,
 *::after {
@@ -5,16 +9,23 @@
 }
 
 html {
+  height: 100%;
   font-family: var(--font-ui);
   font-size: var(--font-size);
   line-height: var(--leading-body);
-  color: var(--c-ink);
-  background: var(--c-canvas);
+  color: var(--ink);
+  background: var(--backdrop) fixed var(--wash);
+  accent-color: var(--accent);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   -webkit-user-select: none;
   user-select: none;
   cursor: default;
+}
+
+/* Inside the app the window behind the page paints the wash. */
+html.native {
+  background: transparent;
 }
 
 body {
@@ -29,6 +40,7 @@ body {
 
 h1,
 h2,
+h3,
 p,
 ol,
 dl,
@@ -39,46 +51,60 @@ figure {
 
 h1 {
   font-size: var(--text-xl);
-  font-weight: 650;
+  font-weight: 700;
   line-height: var(--leading-tight);
-  letter-spacing: -0.012em;
+  text-wrap: balance;
 }
 
 h2 {
-  font-size: var(--text-sm);
-  font-weight: 650;
-  color: var(--c-ink-muted);
+  font-size: var(--text-md);
+  font-weight: 600;
 }
 
 .muted {
-  color: var(--c-ink-muted);
+  color: var(--ink-2);
   font-size: var(--text-sm);
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
   color: inherit;
-}
-
-button {
   cursor: default;
 }
 
-input,
+input:not([type="checkbox"], [type="range"]),
 textarea {
+  cursor: text;
+  caret-color: var(--accent);
   -webkit-user-select: text;
   user-select: text;
 }
 
+::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* No focus rings on buttons and rows, by design: a focused control takes its
+ * hover look instead, and text fields glow. High contrast brings rings back. */
 :focus {
   outline: none;
 }
 
-:focus-visible {
-  outline: 2px solid var(--c-focus);
+:root[data-high-contrast] :focus-visible {
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
-  border-radius: var(--radius-control);
 }
 
 .icon {
@@ -93,12 +119,514 @@ textarea {
 }
 
 ::-webkit-scrollbar {
-  width: 10px;
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  margin: 8px 0;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--c-ink) 18%, transparent);
+  background: var(--scroll);
   border: 3px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-hover);
+  background-clip: padding-box;
+}
+
+::-webkit-search-cancel-button {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  background: var(--ink-3);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M3 3l8 8M11 3l-8 8'/%3E%3C/svg%3E") center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M3 3l8 8M11 3l-8 8'/%3E%3C/svg%3E") center / contain;
+}
+
+/* ---- Raised, primary, destructive --------------------------------------- */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--rim);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  box-shadow: var(--shadow-raised);
+  font-weight: 500;
+}
+
+.button:hover,
+.button:focus-visible {
+  background: var(--raised-hover);
+}
+
+.button:active {
+  background: var(--pressed);
+}
+
+.button:disabled {
+  opacity: 0.55;
+  box-shadow: none;
+}
+
+.button--primary {
+  border-color: transparent;
+  background: var(--accent-fill);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.25),
+    0 6px 14px -4px color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.button--primary:hover,
+.button--primary:focus-visible {
+  background: color-mix(in srgb, var(--accent-fill), black 10%);
+}
+
+.button--primary:active {
+  background: color-mix(in srgb, var(--accent-fill), black 20%);
+}
+
+.button--danger {
+  border-color: color-mix(in srgb, var(--destructive) 45%, transparent);
+  background: color-mix(in srgb, var(--destructive-bg) 10%, transparent);
+  box-shadow: none;
+  color: var(--destructive);
+  font-weight: 600;
+}
+
+.button--danger:hover,
+.button--danger:focus-visible {
+  background: color-mix(in srgb, var(--destructive-bg) 18%, transparent);
+}
+
+.button--danger:active {
+  background: color-mix(in srgb, var(--destructive-bg) 26%, transparent);
+}
+
+.link-button {
+  justify-self: start;
+  min-height: 32px;
+  margin: 0 -10px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.link-button:hover,
+.link-button:focus-visible {
+  background: var(--hover-tint);
+}
+
+/* ---- Ghost -------------------------------------------------------------- */
+
+.ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.ghost-button:hover,
+.ghost-button:focus-visible {
+  background: var(--hover-tint);
+  color: var(--ink);
+}
+
+.ghost-button:active {
+  background: var(--select-tint);
+}
+
+.ghost-button[aria-current="page"] {
+  background: var(--tint);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.ghost-button:disabled {
+  background: none;
+  color: var(--ink-3);
+  opacity: 0.5;
+}
+
+.ghost-button--icon {
+  justify-content: center;
+  width: 34px;
+  padding: 0;
+}
+
+/* ---- Fields --------------------------------------------------------------- */
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field label {
+  font-weight: 600;
+}
+
+.input,
+.search {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--rim);
+  border-radius: var(--radius-control);
+  background: var(--field);
+  box-shadow: 0 0 0 1px var(--line);
+  transition: box-shadow var(--t-fast) ease;
+}
+
+.input:focus,
+.search:focus-within {
+  background: var(--field-focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.input[aria-invalid="true"] {
+  box-shadow: 0 0 0 2px var(--error-ring);
+}
+
+.select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 260px;
+  min-width: 0;
+}
+
+.select select {
+  appearance: none;
+  width: 100%;
+  padding-right: 34px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.select select option {
+  background: var(--dialog-bg);
+  color: var(--ink);
+}
+
+.select .icon {
+  position: absolute;
+  right: 10px;
+  width: 16px;
+  height: 16px;
+  color: var(--ink-2);
+  pointer-events: none;
+}
+
+.switch {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  background: var(--control-off);
+  transition: background-color 200ms ease-out;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  background: var(--knob);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--shadow) 45%, transparent);
+  transition: transform var(--t-pop) var(--spring-pop);
+}
+
+/* Held down, the knob leans the way it is about to go. */
+.switch:active::after {
+  transform: translateX(2px) scaleX(1.16);
+}
+
+.switch:checked {
+  background: var(--accent);
+}
+
+.switch:checked::after {
+  transform: translateX(18px);
+}
+
+.switch:checked:active::after {
+  transform: translateX(16px) scaleX(1.16);
+}
+
+.switch:focus-visible {
+  box-shadow: 0 0 0 4px var(--hover-tint);
+}
+
+.switch:disabled {
+  opacity: 0.5;
+}
+
+.check {
+  appearance: none;
+  display: grid;
+  place-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--check-edge);
+  border-radius: 6px;
+  background: var(--check-bg);
+  transition: background-color var(--t-fast) ease;
+}
+
+.check:checked {
+  border-color: transparent;
+  background: var(--accent-fill);
+}
+
+.check:checked::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border: solid var(--on-accent);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+  transition: transform var(--t-pop) var(--spring-pop);
+}
+
+@starting-style {
+  .check:checked::after {
+    transform: translateY(-1px) rotate(-45deg) scale(0.3);
+  }
+}
+
+.check:disabled {
+  opacity: 0.45;
+}
+
+/* ---- Grouped ---------------------------------------------------------------- */
+
+.segmented,
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 3px;
+  border-radius: var(--radius-track);
+  background: var(--track);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--shadow) 12%, transparent);
+}
+
+.segmented button,
+.stepper button {
+  min-width: 30px;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.stepper button {
+  padding: 0;
+  font-size: var(--text-md);
+}
+
+.segmented button:hover,
+.segmented button:focus-visible,
+.stepper button:hover,
+.stepper button:focus-visible {
+  background: var(--raised);
+  color: var(--ink);
+}
+
+.segmented button[aria-checked="true"] {
+  position: relative;
+  isolation: isolate;
+  background: none;
+  color: var(--accent-text);
+}
+
+/* The chip is its own layer, so ui/motion.ts can slide it between segments. */
+.segmented button[aria-checked="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--seg-on);
+  box-shadow:
+    0 1px 3px color-mix(in srgb, var(--shadow) 22%, transparent),
+    inset 0 1px 0 var(--rim);
+  transform-origin: left;
+}
+
+.stepper button:disabled {
+  background: none;
+  opacity: 0.4;
+}
+
+.stepper output {
+  min-width: 52px;
+  text-align: center;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- People ------------------------------------------------------------------- */
+
+.tag-0 { --tag: var(--tag-0); }
+.tag-1 { --tag: var(--tag-1); }
+.tag-2 { --tag: var(--tag-2); }
+.tag-3 { --tag: var(--tag-3); }
+.tag-4 { --tag: var(--tag-4); }
+.tag-5 { --tag: var(--tag-5); }
+.tag-6 { --tag: var(--tag-6); }
+
+.avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-track);
+  background: color-mix(in srgb, var(--tag-ground), var(--tag) 24%);
+  color: color-mix(in srgb, var(--tag), var(--tag-ink) 55%);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.avatar--sm {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
+}
+
+.avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* The monogram stays underneath until the photo has loaded. */
+.avatar--photo {
+  color: transparent;
+}
+
+/* ---- Glass ------------------------------------------------------------------------
+ * Only for what floats over content: the bars of an open chat, menus, toasts.
+ * Panels and dialogs stay solid. Fallbacks for no blur are in tokens.css. */
+
+.menu,
+.toast,
+.bubble__actions,
+.call__ask,
+.tray__item,
+.tray__option,
+.composer__row,
+.recorder,
+.conv__header {
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+}
+
+/* ---- Motion ---------------------------------------------------------------------
+ * A press answers at once and springs back when let go. Closing, sliding and
+ * reordering are in ui/motion.ts. */
+
+:is(.button, .link-button, .ghost-button, .segmented button, .stepper button, .composer__send, .player__play, .call-button, .call-bar, .reaction, .menu__emoji, .bubble__action, .viewer__button, .media--image, .quote) {
+  transition:
+    transform var(--t-spring) var(--spring),
+    background-color var(--t-fast) ease,
+    color var(--t-fast) ease;
+}
+
+:is(.button, .link-button, .call-bar, .segmented button, .quote):active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: var(--t-press);
+}
+
+:is(.ghost-button, .stepper button, .composer__send, .player__play, .call-button, .reaction, .menu__emoji, .bubble__action, .viewer__button):active:not(:disabled) {
+  transform: scale(0.9);
+  transition-duration: var(--t-press);
+}
+
+:is(.sidebar__footer .ghost-button, .media--image):active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+}
+
+@keyframes drop {
+  from { opacity: 0; transform: translateY(-10px); }
+}
+
+/* Out of nothing, for things that are new and small. */
+@keyframes pop {
+  from { transform: scale(0.4); }
+}
+
+@keyframes fade {
+  from { opacity: 0; }
+}
+
+@keyframes pulse {
+  50% { opacity: 0.45; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0s !important;
+  }
+  :active {
+    transform: none !important;
+  }
+}
+
+.scope-light,
+.scope-dark {
+  color: var(--ink);
 }

@@ -8,7 +8,13 @@ use webkit::{
     prelude::*,
 };
 
-use crate::{bridge, config::Config, desktop, media, scheme, tray};
+use crate::{
+    bridge,
+    config::Config,
+    desktop, media,
+    notify::{self, Action, Note, Notifier},
+    scheme, tray,
+};
 
 pub struct Shell {
     pub app: adw::Application,
@@ -20,7 +26,11 @@ pub struct Shell {
     tray: RefCell<Option<tray::Handle>>,
     core: RefCell<Option<courier_core::Core>>,
     unread: std::cell::Cell<u32>,
+    notifier: RefCell<Option<Notifier>>,
     inhibit: std::cell::Cell<Option<u32>>,
+    /// Call video, under the web view.
+    pub stage: crate::call_video::Stage,
+    pub updater: crate::update::Updater,
 }
 
 impl Shell {
@@ -54,6 +64,17 @@ impl Shell {
         }
 
         let manager = webkit::UserContentManager::new();
+        if !config.hardware_acceleration {
+            // Without it WebKit draws no backdrop blur, and text would show
+            // through the glass. tokens.css makes those surfaces solid.
+            manager.add_script(&webkit::UserScript::new(
+                "document.documentElement.setAttribute('data-solid', '')",
+                webkit::UserContentInjectedFrames::TopFrame,
+                webkit::UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
+        }
         let web = webkit::WebView::builder()
             .web_context(&context)
             .network_session(&session)
@@ -64,8 +85,20 @@ impl Shell {
             .hexpand(true)
             .build();
 
+        // The page is see-through. The window paints the wash behind it, so
+        // it runs unbroken under the header bar, and there is no white flash
+        // while the page loads.
+        web.set_background_color(&gdk::RGBA::TRANSPARENT);
+
+        // Call video is painted natively, below the page. During a video
+        // call the stage turns opaque and the page leaves the call screen
+        // unpainted, so its controls sit over the picture.
+        let stage = crate::call_video::Stage::new();
+        let layers = gtk::Overlay::builder().child(stage.widget()).build();
+        layers.add_overlay(&web);
+
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&web));
+        toasts.set_child(Some(&layers));
 
         let header = adw::HeaderBar::new();
         header.add_css_class("courier-header");
@@ -98,7 +131,10 @@ impl Shell {
             tray: RefCell::new(None),
             core: RefCell::new(None),
             unread: std::cell::Cell::new(0),
+            notifier: RefCell::default(),
             inhibit: std::cell::Cell::new(None),
+            stage,
+            updater: Default::default(),
         });
 
         bridge::install(&shell, &manager);
@@ -198,48 +234,139 @@ impl Shell {
         bridge::emit(&self.web, event);
     }
 
-    fn notification_id(chat: &str) -> String {
-        // Opaque per chat, so a newer message replaces the older notification.
-        format!("chat-{}", courier_core::store::avatar_token(chat))
+    /// Opaque per chat, so a newer message replaces the older notification.
+    /// Reactions have their own, or they would push a message away.
+    fn notification_ids(chat: &str) -> [String; 2] {
+        let token = courier_core::store::avatar_token(chat);
+        [format!("chat-{token}"), format!("reaction-{token}")]
     }
 
-    /// A desktop notification for new messages, unless the window is in front.
+    /// Listen for replies and buttons on notifications.
+    pub fn connect_notifications(self: &Rc<Self>) {
+        let Some(bus) = self.app.dbus_connection() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let notifier = Notifier::new(bus, move |action| {
+            let Some(shell) = weak.upgrade() else { return };
+            match action {
+                Action::Open { chat, token } => {
+                    if let Some(token) = token {
+                        shell.window.set_startup_id(&token);
+                    }
+                    shell.open_chat(&chat);
+                }
+                Action::Reply { chat, text } => shell.reply(chat, text),
+                Action::MarkRead { chat } => shell.mark_read(&chat),
+                Action::Unsupported(note) => shell.notify_plainly(&note),
+            }
+        });
+        *self.notifier.borrow_mut() = Some(notifier);
+    }
+
+    /// A desktop notification for new messages and reactions, unless the
+    /// window is in front.
     fn notify(&self, n: &courier_core::Notification) {
         if self.window.is_active() {
             return;
         }
         let previews = self.config.borrow().message_previews;
-        let body = if !previews {
-            match n.count {
-                1 => "New message".to_owned(),
-                c => format!("{c} new messages"),
-            }
-        } else {
-            match (&n.sender_name, n.count) {
-                (Some(sender), 1) => format!("{sender}: {}", n.preview),
-                (Some(sender), c) => format!("{sender}: {} (+{} more)", n.preview, c - 1),
-                (None, 1) => n.preview.clone(),
-                (None, c) => format!("{} (+{} more)", n.preview, c - 1),
-            }
-        };
-        let title = if previews {
-            n.chat_name.as_str()
-        } else {
-            "Courier"
-        };
-        let notification = gio::Notification::new(title);
-        notification.set_body(Some(&body));
-        notification.set_icon(&gio::ThemedIcon::new(crate::APP_ID));
-        let target = n.chat.to_variant();
+        let (title, body) = notify::words(n, previews);
+        let [message, reaction] = Self::notification_ids(&n.chat);
+        let photo = previews.then(|| media::avatar_file(&n.chat)).flatten();
+        self.show_note(Note {
+            key: if n.reaction.is_some() {
+                reaction
+            } else {
+                message
+            },
+            chat: n.chat.clone(),
+            title,
+            body,
+            image: photo.or_else(desktop::icon_file),
+            unread: n.reaction.is_none(),
+        });
+    }
+
+    fn show_note(&self, note: Note) {
+        match self.notifier.borrow().as_ref() {
+            Some(notifier) => notifier.show(note),
+            None => self.notify_plainly(&note),
+        }
+    }
+
+    /// Without a reply field, "Reply" opens the chat with the cursor in place.
+    fn notify_plainly(&self, note: &Note) {
+        let notification = gio::Notification::new(&note.title);
+        notification.set_body(Some(&note.body));
+        notification.set_icon(&match &note.image {
+            Some(path) => gio::FileIcon::new(&gio::File::for_path(path)).into(),
+            None => desktop::notification_icon(),
+        });
+        let target = note.chat.to_variant();
         notification.set_default_action_and_target_value("app.open-chat", Some(&target));
         notification.add_button_with_target_value("Reply", "app.open-chat", Some(&target));
-        notification.add_button_with_target_value("Mark as Read", "app.mark-read", Some(&target));
-        self.app
-            .send_notification(Some(&Self::notification_id(&n.chat)), &notification);
+        if note.unread {
+            notification.add_button_with_target_value(
+                "Mark as read",
+                "app.mark-read",
+                Some(&target),
+            );
+        }
+        self.app.send_notification(Some(&note.key), &notification);
     }
 
     pub fn withdraw_notification(&self, chat: &str) {
-        self.app.withdraw_notification(&Self::notification_id(chat));
+        for id in Self::notification_ids(chat) {
+            self.app.withdraw_notification(&id);
+            if let Some(notifier) = self.notifier.borrow().as_ref() {
+                notifier.withdraw(id);
+            }
+        }
+    }
+
+    pub fn mark_read(&self, chat: &str) {
+        self.withdraw_notification(chat);
+        let (Some(core), chat) = (self.core(), chat.to_owned()) else {
+            return;
+        };
+        glib::spawn_future_local(async move {
+            if let Err(e) = core.mark_read(chat).await {
+                tracing::warn!(error = %e, "mark as read from notification failed");
+            }
+        });
+    }
+
+    /// Send what was typed into a notification. If that fails, say so and
+    /// give the text back.
+    fn reply(self: &Rc<Self>, chat: String, text: String) {
+        let weak = Rc::downgrade(self);
+        let core = self.core();
+        glib::spawn_future_local(async move {
+            let result = match core {
+                _ if text.len() > courier_ipc::MAX_TEXT_BYTES => Err("It is too long.".to_owned()),
+                Some(core) => core
+                    .send_text(chat.clone(), text.clone(), None)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("Courier isn't ready.".to_owned()),
+            };
+            let Some(shell) = weak.upgrade() else { return };
+            match result {
+                Ok(_) => shell.mark_read(&chat),
+                Err(reason) => {
+                    let [key, _] = Self::notification_ids(&chat);
+                    shell.show_note(Note {
+                        key: format!("{key}-failed"),
+                        chat,
+                        title: "Your reply wasn't sent".into(),
+                        body: format!("{reason}\n“{text}”"),
+                        image: desktop::icon_file(),
+                        unread: false,
+                    });
+                }
+            }
+        });
     }
 
     /// Bring the window up on a chat (notification click).
@@ -309,15 +436,19 @@ impl Shell {
         }
     }
 
-    /// Tell the page the effective theme and match the view's base color, so
-    /// there is no white flash behind the page in dark mode.
+    /// Let the call video show through the page, or cover it again.
+    pub fn show_stage(&self, on: bool) {
+        if on {
+            self.stage.widget().add_css_class("live");
+        } else {
+            self.stage.widget().remove_css_class("live");
+        }
+    }
+
+    /// Tell the page the effective theme and the desktop's accent color.
     pub fn sync_theme(&self) {
         let style = adw::StyleManager::default();
         let dark = style.is_dark();
-        let bg = if dark { "#1b1f1e" } else { "#f6f8f8" };
-        if let Ok(rgba) = gdk::RGBA::parse(bg) {
-            self.web.set_background_color(&rgba);
-        }
         // GTK's `prefers-color-scheme` media query follows the system, not a
         // scheme forced through AdwStyleManager, so style.css keys the dark
         // chrome off this class instead.
@@ -331,6 +462,17 @@ impl Shell {
             Event::ThemeChanged {
                 dark,
                 high_contrast: style.is_high_contrast(),
+                accent: hex(&style.accent_color_rgba()),
+            },
+        );
+    }
+
+    /// Tell the page whether the window has the focus; it marks chats read by it.
+    pub fn sync_focus(&self) {
+        bridge::emit(
+            &self.web,
+            Event::WindowFocus {
+                focused: self.window.is_active(),
             },
         );
     }
@@ -368,21 +510,43 @@ impl Shell {
         config.save();
     }
 
-    /// Files dropped anywhere on the window become attachments for the open chat.
+    /// Files and pictures dropped anywhere on the window become attachments for
+    /// the open chat. Text, and drags that start in Courier, stay with WebKit.
     fn install_drop_target(self: &Rc<Self>) {
-        let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let target = gtk::DropTargetAsync::new(None, gdk::DragAction::COPY);
         // Capture phase: WebKit would otherwise take the drop and try to navigate.
         target.set_propagation_phase(gtk::PropagationPhase::Capture);
+        target.connect_accept(|_, drop| {
+            drop.drag().is_none() && crate::attach::holds_files(&drop.formats())
+        });
         let weak = Rc::downgrade(self);
-        target.connect_drop(move |_, value, _, _| {
-            let (Some(shell), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+        let dragging = move |over| {
+            if let Some(shell) = weak.upgrade() {
+                bridge::emit(&shell.web, Event::MediaDragging { over });
+            }
+        };
+        let entered = dragging.clone();
+        target.connect_drag_enter(move |_, _, _, _| {
+            entered(true);
+            gdk::DragAction::COPY
+        });
+        target.connect_drag_leave(move |_, _| dragging(false));
+        let weak = Rc::downgrade(self);
+        target.connect_drop(move |_, drop, _, _| {
+            let Some(shell) = weak.upgrade() else {
                 return false;
             };
-            let files = crate::attach::dropped(&list.files());
-            if files.is_empty() {
-                return false;
-            }
-            bridge::emit(&shell.web, Event::MediaDropped { files });
+            let drop = drop.clone();
+            glib::spawn_future_local(async move {
+                let files = crate::attach::dropped(&drop).await;
+                drop.finish(if files.is_empty() {
+                    gdk::DragAction::empty()
+                } else {
+                    gdk::DragAction::COPY
+                });
+                bridge::emit(&shell.web, Event::MediaDragging { over: false });
+                bridge::emit(&shell.web, Event::MediaDropped { files });
+            });
             true
         });
         self.toasts.add_controller(target);
@@ -404,6 +568,11 @@ impl Shell {
             c.audio_output = (!o.is_empty()).then_some(o);
         }
         c.save();
+    }
+
+    /// Sleep is held off for exactly as long as a call lasts.
+    pub fn in_call(&self) -> bool {
+        self.inhibit.get().is_some()
     }
 
     /// Keep the session from idling or suspending during a call.
@@ -453,20 +622,21 @@ impl Shell {
         });
 
         let weak = Rc::downgrade(self);
-        self.window.connect_is_active_notify(move |window| {
+        self.window.connect_is_active_notify(move |_| {
             if let Some(shell) = weak.upgrade() {
-                bridge::emit(
-                    &shell.web,
-                    Event::WindowFocus {
-                        focused: window.is_active(),
-                    },
-                );
+                shell.sync_focus();
             }
         });
 
         let style = adw::StyleManager::default();
         let weak = Rc::downgrade(self);
         style.connect_dark_notify(move |_| {
+            if let Some(shell) = weak.upgrade() {
+                shell.sync_theme();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        style.connect_accent_color_rgba_notify(move |_| {
             if let Some(shell) = weak.upgrade() {
                 shell.sync_theme();
             }
@@ -562,14 +732,24 @@ impl Config {
     }
 }
 
+fn hex(c: &gdk::RGBA) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(c.red()),
+        byte(c.green()),
+        byte(c.blue())
+    )
+}
+
 fn main_menu_button() -> gtk::MenuButton {
     let view = gio::Menu::new();
-    view.append(Some("Zoom In"), Some("app.zoom-in"));
-    view.append(Some("Zoom Out"), Some("app.zoom-out"));
-    view.append(Some("Actual Size"), Some("app.zoom-reset"));
+    view.append(Some("Zoom in"), Some("app.zoom-in"));
+    view.append(Some("Zoom out"), Some("app.zoom-out"));
+    view.append(Some("Actual size"), Some("app.zoom-reset"));
     let app = gio::Menu::new();
     app.append(Some("Settings"), Some("app.preferences"));
-    app.append(Some("Reload Interface"), Some("app.reload"));
+    app.append(Some("Reload interface"), Some("app.reload"));
     app.append(Some("About Courier"), Some("app.about"));
     app.append(Some("Quit"), Some("app.quit"));
     let menu = gio::Menu::new();
@@ -579,6 +759,16 @@ fn main_menu_button() -> gtk::MenuButton {
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
         .primary(true)
-        .tooltip_text("Main Menu")
+        .tooltip_text("Main menu")
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_is_sent_as_hex() {
+        assert_eq!(hex(&gdk::RGBA::new(0.0, 0.5, 1.0, 1.0)), "#0080ff");
+    }
 }

@@ -30,6 +30,8 @@ pub struct Picked {
     pub name: String,
     pub mime: String,
     pub kind: MessageKind,
+    /// Our own copy of a pasted or dropped picture; deleted once forgotten.
+    pub temporary: bool,
 }
 
 thread_local! {
@@ -50,7 +52,10 @@ pub fn picked(token: &str) -> Option<Picked> {
 }
 
 pub fn forget(token: &str) {
-    PICKED.with(|p| p.borrow_mut().remove(token));
+    let gone = PICKED.with(|p| p.borrow_mut().remove(token));
+    if let Some(file) = gone.filter(|f| f.temporary) {
+        let _ = std::fs::remove_file(file.path);
+    }
 }
 
 fn random_token() -> String {
@@ -76,8 +81,20 @@ fn kind_for(mime: &str) -> MessageKind {
 
 /// Register a local file for sending and describe it to the page.
 pub fn register(path: &Path) -> Option<PickedFile> {
+    register_as(path, None)
+}
+
+/// Register a file Courier made itself, shown as `name`.
+pub fn register_temporary(path: &Path, name: &str) -> Option<PickedFile> {
+    register_as(path, Some(name))
+}
+
+fn register_as(path: &Path, temporary: Option<&str>) -> Option<PickedFile> {
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    let name = path.file_name()?.to_string_lossy().into_owned();
+    let name = match temporary {
+        Some(name) => name.to_owned(),
+        None => path.file_name()?.to_string_lossy().into_owned(),
+    };
     let (content_type, _) = gio::content_type_guess(Some(path), None);
     let mime = gio::content_type_get_mime_type(&content_type)
         .map(|m| m.to_string())
@@ -93,6 +110,7 @@ pub fn register(path: &Path) -> Option<PickedFile> {
                 name: name.clone(),
                 mime,
                 kind,
+                temporary: temporary.is_some(),
             },
         )
     });
@@ -179,6 +197,16 @@ fn safe_mime(mime: Option<&str>) -> String {
     } else {
         "application/octet-stream".into()
     }
+}
+
+/// The cached profile photo of a chat, for notifications.
+pub fn avatar_file(jid: &str) -> Option<PathBuf> {
+    let name = format!("{}.jpg", courier_core::store::avatar_token(jid));
+    AVATAR_DIRS
+        .get()?
+        .iter()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
 }
 
 fn fail(request: &URISchemeRequest) {

@@ -66,8 +66,8 @@ export function pickContact(contacts: Contact[], onPick: (jid: string, name: str
         h("p", {
           class: "muted picker__empty",
           text: contacts.length
-            ? "No contact matches. Type a full number with country code to message it."
-            : "No saved contacts yet. Type a full number with country code.",
+            ? "No contact matches. To message a number, type all of it with the country code."
+            : "No saved contacts yet. To message a number, type all of it with the country code.",
         }),
       );
     }
@@ -98,7 +98,7 @@ export function pickChats(chats: ChatSummary[], max: number, onPick: (ids: strin
       .filter((c) => !query || c.name.toLocaleLowerCase().includes(query))
       .slice(0, 200)
       .map((c) => {
-        const box = h("input", { attrs: { type: "checkbox", id: `fw-${c.id}` } });
+        const box = h("input", { class: "check", attrs: { type: "checkbox", id: `fw-${c.id}` } });
         box.checked = chosen.has(c.id);
         box.disabled = !box.checked && chosen.size >= max;
         box.addEventListener("change", () => {
@@ -117,7 +117,7 @@ export function pickChats(chats: ChatSummary[], max: number, onPick: (ids: strin
           h("span", { class: "picker__name", text: c.name }),
         );
       });
-    list.replaceChildren(...rows);
+    list.replaceChildren(...(rows.length ? rows : [h("p", { class: "muted picker__empty", text: "No chat has that name." })]));
   };
   const filter = filterField("Search chats", (q) => {
     query = q;

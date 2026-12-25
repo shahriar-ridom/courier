@@ -1,0 +1,103 @@
+# Builds the packages when a release is published on GitHub and attaches them.
+# The version comes from the release's tag (v1.2.3); no file has to be changed.
+# Installed copies of Courier find the release once SHA256SUMS is attached.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build again, such as v0.2.0
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag || github.event.release.tag_name }}
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The oldest system the packages support. See packaging/setup-debian.sh.
+    container: debian:trixie-slim
+    timeout-minutes: 90
+    env:
+      COURIER_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - name: Install certificates and git
+        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install build tools
+        run: |
+          packaging/setup-debian.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build packages
+        shell: bash
+        run: packaging/build.sh "${TAG#v}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # A release that doesn't install would break every copy that updates to it.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:trixie-slim", kind: deb }
+          - { image: "ubuntu:26.04", kind: deb }
+          - { image: "fedora:latest", kind: rpm }
+          - { image: "archlinux:latest", kind: arch }
+          - { image: "debian:trixie-slim", kind: archive }
+          - { image: "ubuntu:24.04", kind: appimage }
+    name: test (${{ matrix.kind }}, ${{ matrix.image }})
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - name: Install and start
+        run: >
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE"
+          sh /src/packaging/test-install.sh "$KIND" "${TAG#v}"
+        env:
+          IMAGE: ${{ matrix.image }}
+          KIND: ${{ matrix.kind }}
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - name: Attach to the release
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          # The checksums go last: the updater waits for them.
+          find . -type f ! -name SHA256SUMS -exec gh release upload "$TAG" --clobber {} +
+          gh release upload "$TAG" --clobber SHA256SUMS

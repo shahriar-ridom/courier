@@ -1,12 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <!-- Courier: a lagoon tile with a speech bubble cut like a postage stamp,
-       and an amber postmark. Original artwork; no third-party marks. -->
-  <rect x="8" y="8" width="112" height="112" rx="26" fill="#1b6b5f"/>
-  <path d="M34 36h60a10 10 0 0 1 10 10v30a10 10 0 0 1-10 10H60l-16 14V86h-10a10 10 0 0 1-10-10V46a10 10 0 0 1 10-10z" fill="#f6f8f8"/>
-  <g fill="#1b6b5f">
-    <rect x="38" y="50" width="40" height="6" rx="3"/>
-    <rect x="38" y="64" width="28" height="6" rx="3"/>
-  </g>
-  <circle cx="92" cy="40" r="15" fill="#e9a23b" stroke="#1b6b5f" stroke-width="4"/>
-  <path d="M84 40h16M84 35h16M84 45h16" stroke="#2a1c05" stroke-width="2" stroke-linecap="round" opacity=".55"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="170 170 684 684">
+  <!-- Courier: a bird whose tail closes a speech bubble. -->
+  <defs>
+    <linearGradient id="tile" x1="182" y1="181" x2="842" y2="842" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1b2f33"/>
+      <stop offset="1" stop-color="#0d1a1b"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="330" y1="480" x2="560" y2="560" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2ecc6a"/>
+      <stop offset="1" stop-color="#1fb27c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tile)" d="M342 181H682C782 181 842 241 842 341V682C842 782 782 842 682 842H342C242 842 182 782 182 682V341C182 241 242 181 342 181Z"/>
+  <path fill="none" stroke="#3b4f52" stroke-width="4" d="M342 203H682C769 203 821 254 821 341V682C821 769 769 821 682 821H342C255 821 203 769 203 682V341C203 254 255 203 342 203Z"/>
+  <path fill="url(#ring)" d="M334 447L356 479A161 161 0 0 0 380 614L364 671L424 656A161 161 0 0 0 660 457Q671 442 688 438A193 193 0 0 1 416 689L318 714L346 620A193 193 0 0 1 334 447Z"/>
+  <path fill="#f4f1e6" d="M504 328C547 325 587 337 621 361L587 378C571 369 552 363 533 361Z"/>
+  <path fill="#e05433" d="M439 281L554 409L530 427L426 364C421 335 425 305 439 281Z"/>
+  <path fill="#1fb27c" d="M325 323L526 439C553 455 564 482 564 510C564 552 535 578 500 585C462 592 428 600 399 623L471 527C380 515 318 440 323 345Z"/>
+  <path fill="#2bd268" d="M325 323L526 439C553 455 564 482 564 510C564 525 561 538 556 546C560 480 510 465 450 445C400 428 345 410 323 350Z"/>
+  <path fill="#f4f1e6" d="M545 437C575 420 590 377 635 376C660 376 675 387 680 402L705 420C670 417 652 440 641 468C622 520 610 560 543 584C590 540 595 480 545 437Z"/>
+  <path fill="none" stroke="#f4f1e6" stroke-width="14" stroke-linecap="round" d="M633 574Q616 611 583 632M548 648L560 643"/>
 </svg>

@@ -9,7 +9,7 @@ use courier_ipc::{
     MessageStatus, Quote, Reaction, SearchHit,
 };
 use sqlx::{
-    Row, SqlitePool,
+    Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{
@@ -295,6 +295,14 @@ impl Store {
         Ok(Self { pool })
     }
 
+    /// A transaction that takes the write lock at once. A plain `begin` takes
+    /// it at the first write; if that follows a read and another connection
+    /// wrote in between, SQLite fails it as SQLITE_BUSY_SNAPSHOT (517), which
+    /// the busy timeout does not retry. Waiting for the lock here does.
+    async fn write(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
     pub async fn close(&self) {
         self.pool.close().await;
     }
@@ -380,14 +388,15 @@ impl Store {
         if !lid.ends_with("@lid") || !pn.ends_with("@s.whatsapp.net") {
             return Ok(false);
         }
-        let mut tx = self.pool.begin().await?;
+        // Nearly always known already: find out without the write lock.
         let known: Option<String> = sqlx::query_scalar("SELECT pn FROM aliases WHERE lid = ?1")
             .bind(lid)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&self.pool)
             .await?;
         if known.as_deref() == Some(pn) {
             return Ok(false);
         }
+        let mut tx = self.write().await?;
         sqlx::query(
             "INSERT INTO aliases (lid, pn) VALUES (?1, ?2)
              ON CONFLICT (lid) DO UPDATE SET pn = excluded.pn",
@@ -576,7 +585,7 @@ impl Store {
         messages: &[NewMessage],
         count_unread: bool,
     ) -> Result<(Vec<NewMessage>, Vec<String>), StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write().await?;
         let mut added = Vec::new();
         let mut chats: Vec<String> = Vec::new();
         for m in messages {
@@ -689,7 +698,7 @@ impl Store {
 
     /// Deleted for everyone: drop the text and reactions, keep a marker row.
     pub async fn revoke(&self, chat: &str, id: &str) -> Result<bool, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write().await?;
         let n = sqlx::query(
             "UPDATE messages SET body = NULL, revoked = 1, quoted_id = NULL,
                 quoted_sender = NULL, quoted_preview = NULL
@@ -723,7 +732,7 @@ impl Store {
 
     /// Deleted for me: the row goes away.
     pub async fn delete_message(&self, chat: &str, id: &str) -> Result<bool, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write().await?;
         let n = sqlx::query("DELETE FROM messages WHERE chat_jid = ?1 AND id = ?2")
             .bind(chat)
             .bind(id)
@@ -806,7 +815,7 @@ impl Store {
         status: MessageStatus,
     ) -> Result<Vec<String>, StoreError> {
         let mut changed = Vec::new();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write().await?;
         for id in ids {
             let n = sqlx::query(
                 "UPDATE messages SET status = ?3
@@ -830,7 +839,7 @@ impl Store {
 
     /// The newest `unread` incoming messages, as `(id, sender)`, then zero the count.
     pub async fn take_unread(&self, chat: &str) -> Result<Vec<(String, String)>, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write().await?;
         let unread: i64 = sqlx::query_scalar("SELECT unread FROM chats WHERE jid = ?1")
             .bind(chat)
             .fetch_optional(&mut *tx)
@@ -1079,6 +1088,22 @@ impl Store {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Point an attachment at a fresh copy on WhatsApp's servers.
+    pub async fn set_media_path(
+        &self,
+        chat: &str,
+        id: &str,
+        direct_path: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE media SET direct_path = ?3 WHERE chat_jid = ?1 AND msg_id = ?2")
+            .bind(chat)
+            .bind(id)
+            .bind(direct_path)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1356,12 +1381,63 @@ mod tests {
         }
     }
 
+    /// Close the store at the end of the test. SQLCipher frees its memory when
+    /// the process exits, and a connection still closing on sqlx's thread then
+    /// crashes the test run after every test has passed.
     async fn temp_store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.db"), &DbKey::random())
             .await
             .unwrap();
         (dir, store)
+    }
+
+    /// Reading a chat, or learning an alias, while messages arrive. A write
+    /// after a read in one deferred transaction failed with "database is
+    /// locked" (code 517) here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_that_write_survive_arriving_messages() {
+        let (_dir, store) = temp_store().await;
+        let chat = "1@s.whatsapp.net";
+        let arriving = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for i in 0..300 {
+                    store
+                        .insert_messages(&[msg(chat, &format!("M{i}"), false, i, "hi")], true)
+                        .await?;
+                }
+                Ok::<_, StoreError>(())
+            })
+        };
+        let reading = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut taken = 0;
+                for _ in 0..300 {
+                    taken += store.take_unread(chat).await?.len();
+                }
+                Ok::<_, StoreError>(taken)
+            })
+        };
+        let aliases = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for i in 0..300 {
+                    store
+                        .set_alias(&format!("{i}@lid"), &format!("9{i}@s.whatsapp.net"))
+                        .await?;
+                }
+                Ok::<_, StoreError>(())
+            })
+        };
+        arriving.await.unwrap().unwrap();
+        let taken = reading.await.unwrap().unwrap();
+        aliases.await.unwrap().unwrap();
+        // Every message was handed out as unread once, none lost or repeated.
+        let rest = store.take_unread(chat).await.unwrap().len();
+        assert_eq!(taken + rest, 300);
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1395,7 +1471,8 @@ mod tests {
             Store::open(&path, &other).await,
             Err(StoreError::WrongKey)
         ));
-        assert!(Store::open(&path, &key).await.is_ok());
+        let store = Store::open(&path, &key).await.unwrap();
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1462,6 +1539,7 @@ mod tests {
         let unread = store.take_unread(a).await.unwrap();
         assert_eq!(unread.len(), 2);
         assert_eq!(store.total_unread(0).await.unwrap(), 0);
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1526,6 +1604,7 @@ mod tests {
             store.chats(None).await.unwrap()[0].last_preview.as_deref(),
             Some("This message was deleted")
         );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1586,6 +1665,7 @@ mod tests {
             .unwrap();
         assert!(!store.chats(None).await.unwrap()[0].archived);
         assert_eq!(store.total_unread(100).await.unwrap(), 3);
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1615,6 +1695,11 @@ mod tests {
             store.media_thumb(c, "IMG").await.unwrap(),
             Some(vec![0xff, 0xd8, 0xff])
         );
+
+        store.set_media_path(c, "IMG", "/v/new").await.unwrap();
+        let row = store.media(c, "IMG").await.unwrap().unwrap();
+        assert_eq!(row.direct_path.as_deref(), Some("/v/new"));
+        assert!(row.media_key.is_some());
 
         store
             .set_local_file(c, "IMG", Some("abc.jpg"), 20)
@@ -1659,6 +1744,7 @@ mod tests {
                 .media_key
                 .is_none()
         );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -1690,6 +1776,7 @@ mod tests {
         );
         assert_eq!(calls[0].name, "Ada");
         assert_eq!(store.display(p).await.unwrap().0, "Ada");
+        store.close().await;
     }
 
     #[test]

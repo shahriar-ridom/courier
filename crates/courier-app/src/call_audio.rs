@@ -25,7 +25,7 @@ pub struct CallAudio {
     playout: gst::Pipeline,
     pump: glib::JoinHandle<()>,
     /// Owned here so the stats timer stops with the call.
-    _stats: Arc<[AtomicU64; 3]>,
+    _stats: Arc<[AtomicU64; 4]>,
 }
 
 thread_local! {
@@ -37,21 +37,29 @@ thread_local! {
 /// streaming threads, and the echo canceller and its probe lock each other
 /// while they stop: doing it on the GTK thread froze the window (Phase 5 live
 /// test, 2026-11-06). Order matters: the canceller (capture) goes first.
-fn shut_down(pipelines: Vec<gst::Element>) {
+pub(crate) fn shut_down(pipelines: Vec<gst::Element>) {
+    shut_down_then(pipelines, || {});
+}
+
+/// [`shut_down`], then `after` on the same worker thread: for resources a
+/// pipeline uses until it has stopped.
+pub(crate) fn shut_down_then(pipelines: Vec<gst::Element>, after: impl FnOnce() + Send + 'static) {
     if pipelines.is_empty() {
+        after();
         return;
     }
     let spawned = std::thread::Builder::new()
-        .name("courier-audio-stop".into())
+        .name("courier-media-stop".into())
         .spawn(move || {
             for p in pipelines {
                 if p.set_state(gst::State::Null).is_err() {
-                    tracing::warn!("an audio pipeline did not stop cleanly");
+                    tracing::warn!("a media pipeline did not stop cleanly");
                 }
             }
+            after();
         });
     if let Err(e) = spawned {
-        tracing::error!(error = %e, "could not stop audio pipelines");
+        tracing::error!(error = %e, "could not stop media pipelines");
     }
 }
 
@@ -135,7 +143,9 @@ pub fn start(
     let pending: Arc<Mutex<Vec<i16>>> = Arc::default();
     // Frame counters for the log: sent to the engine, dropped (engine not
     // reading), played out. Logged every 5 s while the call runs.
-    let stats: Arc<[AtomicU64; 3]> = Arc::new(Default::default());
+    // The fourth is the loudest sample played (0 to 32767): it tells a silent
+    // stream from the other side apart from a speaker that stays quiet.
+    let stats: Arc<[AtomicU64; 4]> = Arc::new(Default::default());
     let mic_stats = stats.clone();
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -171,6 +181,8 @@ pub fn start(
     let pump = glib::spawn_future_local(async move {
         while let Ok(frame) = speaker.recv().await {
             play_stats[2].fetch_add(1, Ordering::Relaxed);
+            let peak = frame.iter().map(|s| u64::from(s.unsigned_abs())).max();
+            play_stats[3].fetch_max(peak.unwrap_or(0), Ordering::Relaxed);
             let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
             if appsrc
                 .push_buffer(gst::Buffer::from_mut_slice(bytes))
@@ -201,6 +213,7 @@ pub fn start(
             mic_sent = s[0].swap(0, Ordering::Relaxed),
             mic_dropped = s[1].swap(0, Ordering::Relaxed),
             played = s[2].swap(0, Ordering::Relaxed),
+            played_peak = s[3].swap(0, Ordering::Relaxed),
             "call audio frames in the last 5 s"
         );
         glib::ControlFlow::Continue
