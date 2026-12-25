@@ -215,11 +215,21 @@ dbus-run-session cargo test -p courier replies_come -- --ignored
 
 `data/icons/hicolor/scalable/apps/io.github.courier.Courier.svg` is the one
 drawing; the interface imports the same file. After a change, render the PNG
-used by notifications and the tray:
+used by notifications:
 
 ```
 rsvg-convert -w 256 -h 256 data/icons/hicolor/scalable/apps/io.github.courier.Courier.svg \
   -o data/icons/hicolor/256x256/apps/io.github.courier.Courier.png
+```
+
+The tray uses the one-colour drawing in `hicolor/symbolic`. GNOME and KDE get it
+by name and colour it themselves. Other bars get `data/icons/tray.png`, which
+Courier fills with a light or dark colour to suit the system's style:
+
+```
+rsvg-convert -w 96 -h 96 data/icons/hicolor/symbolic/apps/io.github.courier.Courier-symbolic.svg \
+  -o data/icons/tray.png
+cargo test -p courier shows_in_the_tray -- --ignored   # shows it for 15 s
 ```
 
 On Wayland the dock and window switcher find the icon through an installed

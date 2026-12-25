@@ -8,6 +8,9 @@ use crate::{APP_DIR, APP_ID};
 const ICON: &[u8] =
     include_bytes!("../../../data/icons/hicolor/256x256/apps/io.github.courier.Courier.png");
 
+/// The one-colour icon for the tray; only its transparency is used.
+const TRAY_ICON: &[u8] = include_bytes!("../../../data/icons/tray.png");
+
 /// Courier's icon as a file. Other programs, such as the notification server,
 /// only find the themed icon once Courier is installed.
 pub fn icon_file() -> Option<PathBuf> {
@@ -33,10 +36,10 @@ pub fn notification_icon() -> gio::Icon {
     }
 }
 
-/// The icon's pixels for tray hosts that cannot find it by name: width,
-/// height and ARGB bytes, for each size.
-pub fn icon_pixels() -> Vec<(i32, i32, Vec<u8>)> {
-    let Ok(full) = gtk::gdk_pixbuf::Pixbuf::from_read(ICON) else {
+/// The tray icon drawn in one colour: width, height and ARGB bytes, for each
+/// size.
+pub fn tray_pixels([r, g, b]: [u8; 3]) -> Vec<(i32, i32, Vec<u8>)> {
+    let Ok(full) = gtk::gdk_pixbuf::Pixbuf::from_read(TRAY_ICON) else {
         return Vec::new();
     };
     [24, 48, 96]
@@ -48,7 +51,7 @@ pub fn icon_pixels() -> Vec<(i32, i32, Vec<u8>)> {
             let argb = bytes
                 .chunks(stride)
                 .flat_map(|row| row[..width].as_chunks::<4>().0)
-                .flat_map(|c| [c[3], c[0], c[1], c[2]])
+                .flat_map(|c| [c[3], r, g, b])
                 .collect();
             Some((size, size, argb))
         })
@@ -143,13 +146,15 @@ mod tests {
 
     #[test]
     fn tray_pixels_are_argb() {
-        let icons = icon_pixels();
+        let icons = tray_pixels([1, 2, 3]);
         assert_eq!(icons.len(), 3);
         for (w, h, data) in icons {
             assert_eq!(data.len(), (w * h * 4) as usize);
-            // See-through corner, solid middle.
-            assert_eq!(data[0], 0);
-            assert_eq!(data[((h / 2 * w + w / 2) * 4) as usize], 255);
+            // See-through corner, a solid shape, one colour throughout.
+            let pixels = data.as_chunks::<4>().0;
+            assert_eq!(pixels[0][0], 0);
+            assert!(pixels.iter().any(|p| p[0] == 255));
+            assert!(pixels.iter().all(|p| p[1..] == [1, 2, 3]));
         }
     }
 }

@@ -191,6 +191,9 @@ fn start_tray(shell: &Rc<shell::Shell>) -> bool {
     };
     let handle = tray::spawn(tx, icon_path);
     let available = handle.is_some();
+    if let (Some(handle), Some(bus)) = (&handle, shell.app.dbus_connection()) {
+        glib::spawn_future_local(tray::follow_system_style(bus, handle.clone()));
+    }
     shell.set_tray(handle);
     if available {
         let weak = Rc::downgrade(shell);
